@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -18,17 +19,21 @@ class RepairDownloader:
         self.files = files or {}
         self.ids = ids or {}
         self.queries = 0
+        self.task_queries = []
         self.file_queries = []
+        self.metadata_queries = []
 
     def list_tasks(self, hashes=None):
         self.queries += 1
-        return self.tasks
+        self.task_queries.append(None if hashes is None else list(hashes))
+        return self.tasks if hashes is None else {key: self.tasks[key] for key in hashes if key in self.tasks}
 
     def list_task_files(self, info_hash):
         self.file_queries.append(info_hash)
         return self.files[info_hash]
 
     def task_mteam_metadata(self, info_hash):
+        self.metadata_queries.append(info_hash)
         value = self.ids[info_hash]
         return {"comment": value[0]}, [{"url": value[1]}]
 
@@ -84,6 +89,27 @@ class DataRepairTests(unittest.TestCase):
     def saved(self, path):
         return app.read_json(app.RECORDS_FILE, {})["sub"][app.normalize_code(path.name)]["local_files"][str(path)]
 
+    def test_subscription_and_file_repairs_have_separate_log_rounds(self):
+        video = self.video("ABC-123 开始.mp4")
+        with patch.object(app.MTEAM_POLL_CACHE, "round_id", "previous-check", create=True):
+            whole = self.run_job()
+            with patch.object(app, "repair_subscription_data", side_effect=app.AppError("模拟修复失败")):
+                single = self.run_job(path=video, code="ABC-123")
+            self.assertEqual(app.MTEAM_POLL_CACHE.round_id, "previous-check")
+        self.assertEqual(whole["state"], "completed")
+        self.assertEqual(single["state"], "failed")
+        logs = app.get_logs(subscription="Actress")
+        for job, scope, outcome_event, outcome in (
+            (whole, "整订阅修复", "repair_completed", "完成"),
+            (single, "单文件修复 · ABC-123", "repair_failed", "失败"),
+        ):
+            entries = [entry for entry in logs if entry["round_id"] == f"repair-{job['job_id']}"]
+            separators = [entry["message"] for entry in entries if entry["event"] == "run_separator"]
+            self.assertEqual(separators, [f"本轮修复开始 · {scope}", f"本轮修复结束 · {scope} · {outcome}"])
+            self.assertEqual(entries[1]["event"], "repair_started")
+            self.assertEqual(entries[-2]["event"], outcome_event)
+            self.assertTrue(all(entry["subscription"] == "Actress" for entry in entries))
+
     def test_subscription_repair_archives_legacy_video_and_matching_sidecars(self):
         old = self.video("SNIS-872.mp4", "22999", archived=False)
         old.with_suffix(".nfo").write_text("<movie><title>Old title</title></movie>", encoding="utf-8")
@@ -136,7 +162,7 @@ class DataRepairTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
         self.assertEqual(self.saved(new)["id"], "22999")
-        detail.assert_called_once_with("22999", "token", force_refresh=True)
+        detail.assert_called_once_with("22999", "token", force_refresh=False)
 
     def test_manual_check_archives_other_numbers_when_one_destination_is_blocked(self):
         good = self.video("SNIS-872.mp4", "22999", archived=False)
@@ -170,13 +196,50 @@ class DataRepairTests(unittest.TestCase):
         downloader = RepairDownloader({"bound": {
             "complete": True, "name": video.name, "save_path": str(self.root / "wrong"),
             "content_path": str(self.root / "wrong" / video.name),
-        }}, {"bound": [{"name": video.name}]})
+        }}, {"bound": [{"name": video.name}]}, {"bound": ("22999", "https://bt1.manfuz.co/announce")})
         with patch.object(app, "mteam_detail", return_value=self.detail(2)):
             job = self.run_job(downloader)
         self.assertEqual(job["state"], "completed", job["message"])
         self.assertEqual(job["summary"]["archive_failed"], 1)
         self.assertTrue(video.exists())
         self.assertTrue(any("请检查路径映射" in log["message"] for log in app.get_logs()))
+        self.assertEqual(downloader.task_queries, [["bound"]])
+
+    def test_repair_uses_sqlite_hash_without_reading_torrent_file_paths(self):
+        first = self.video("ABC-123 one.mp4", "11111")
+        second = self.video("ABC-123 two.mp4", "11111")
+        info_hash = "a" * 40
+        app.index_subscription_videos("sub", app.scan_local_releases(str(self.videos)),
+                                      app.read_json(app.RECORDS_FILE, {})["sub"])
+        with closing(app.connect_video_database()) as database:
+            with database:
+                database.execute("UPDATE local_video_files SET torrent_hash=? WHERE subscription_id='sub'", (info_hash.upper(),))
+        downloader = RepairDownloader(
+            {info_hash: {"name": "different title", "content_path": "/different/location"}},
+            ids={info_hash: ("22222", "https://bt1.manfuz.co/announce")},
+        )
+        with patch.object(app, "mteam_detail", return_value=self.detail(2)) as detail:
+            job = self.run_job(downloader)
+        self.assertEqual(job["summary"]["corrected"], 2)
+        self.assertEqual(downloader.task_queries, [[info_hash]])
+        self.assertEqual(downloader.metadata_queries, [info_hash])
+        self.assertEqual(downloader.file_queries, [])
+        self.assertEqual(detail.call_args.args[0], "22222")
+        self.assertEqual(self.saved(first)["torrent_hash"], info_hash)
+        self.assertEqual(self.saved(second)["torrent_hash"], info_hash)
+
+    def test_repair_only_uses_path_for_unbound_files_when_a_saved_hash_is_missing(self):
+        bound = self.video("ABC-123.mp4", "11111", {"torrent_hash": "a" * 40})
+        unbound = self.video("DEF-456.mp4")
+        downloader = self.matched_downloader([("wrong", bound, "33333"), ("right", unbound, "22222")])
+        with patch.object(app, "mteam_detail", return_value=self.detail(2)):
+            job = self.run_job(downloader)
+        self.assertEqual(job["summary"]["refreshed"], 2)
+        self.assertEqual(self.saved(bound)["id"], "11111")
+        self.assertEqual(self.saved(unbound)["id"], "22222")
+        self.assertEqual(downloader.task_queries, [["a" * 40], None])
+        self.assertEqual(downloader.file_queries, ["right"])
+        self.assertEqual(downloader.metadata_queries, ["right"])
 
     def test_all_ids_are_corrected_before_details_and_each_id_is_fetched_once(self):
         first = self.video("ABC-123 one.mp4", "11111", {"mediainfo": "old", "subtitle_check": {"state": "not_found"}})
@@ -185,7 +248,7 @@ class DataRepairTests(unittest.TestCase):
         def fetch(identifier, token, force_refresh=False):
             self.assertEqual(self.saved(first)["id"], "22222")
             self.assertEqual(self.saved(second)["id"], "22222")
-            self.assertTrue(force_refresh)
+            self.assertFalse(force_refresh)
             return self.detail(2)
         with patch.object(app, "mteam_detail", side_effect=fetch) as request, patch.object(app, "mteam_subtitle_download") as subtitles:
             job = self.run_job(downloader)
@@ -214,7 +277,7 @@ class DataRepairTests(unittest.TestCase):
         self.assertEqual(job["summary"]["total"], 1)
         self.assertEqual(self.saved(first)["id"], "22222")
         self.assertEqual(self.saved(second), previous)
-        details.assert_called_once_with("22222", "token", force_refresh=True)
+        details.assert_called_once_with("22222", "token", force_refresh=False)
 
     def test_unmatched_existing_file_id_refreshes_and_missing_id_is_skipped(self):
         first = self.video("ABC-123 one.mp4", "22222")
@@ -347,6 +410,187 @@ class DataRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(app.AppError, "单视频修复"):
             app.queue_data_repair("sub")
 
+    def test_mixed_queue_preserves_order_upgrades_legacy_ids_and_cancels_individually(self):
+        video = self.video()
+        app.write_json(app.REQUEST_FILE, {"trigger": "manual", "created_at": app.now_iso()})
+        initial = app.list_task_queue()["items"][0]
+        self.assertEqual(initial["scope"], "all")
+        self.assertEqual(app.queue_scan()["queue_id"], initial["id"])
+        repair = app.queue_data_repair("sub", str(video), "ABC-123")
+        check = app.queue_scan(subscription_id="sub")
+        updated = app.queue_scan(subscription_id="sub", refresh_existing_info=True)
+        self.assertEqual(app.queue_scan(subscription_id="sub")["queue_id"], check["queue_id"])
+        items = app.list_task_queue()["items"]
+        self.assertEqual([item["id"] for item in items],
+                         [initial["id"], repair["job_id"], check["queue_id"], updated["queue_id"]])
+        self.assertEqual(items[1]["filename"], video.name)
+        self.assertNotIn("path", items[1])
+        self.assertEqual(app.get_status()["task_queue_count"], 4)
+
+        status = {"state": "waiting_retry", "run_id": "active", "retry_at": app.time.time() + 300}
+        cooldown = {"retry_at": status["retry_at"], "resume": True}
+        app.write_json(app.STATUS_FILE, status)
+        app.write_json(app.MTEAM_LIMIT_FILE, cooldown)
+        result = app.cancel_queued_task(check["queue_id"])
+        self.assertEqual(result["status"]["task_queue_count"], 3)
+        cancelled = app.cancel_queued_task(repair["job_id"])
+        self.assertEqual(cancelled["job"]["state"], "cancelled")
+        self.assertEqual(app.read_json(app.STATUS_FILE, {}), status)
+        self.assertEqual(app.read_json(app.MTEAM_LIMIT_FILE, {}), cooldown)
+        queue = app.list_task_queue()
+        self.assertEqual([item["id"] for item in queue["items"]], [initial["id"], updated["queue_id"]])
+        self.assertFalse(queue["active"][0]["can_cancel"])
+        self.assertEqual(queue["active"][0]["state"], "waiting_retry")
+        self.assertTrue(video.is_file())
+        self.assertTrue({"check_queue_cancelled", "repair_cancelled"} <= {entry["event"] for entry in app.get_logs()})
+
+    def test_claimed_and_started_repairs_cannot_be_cancelled_and_cancelled_repairs_do_not_recover(self):
+        first = app.queue_data_repair("sub")
+        request = app.pop_scan_request()
+        with self.assertRaises(app.TaskQueueConflict):
+            app.cancel_queued_task(first["job_id"])
+
+        job = app.read_repair_jobs()[first["job_id"]]
+        job.update(state="running", started_at=app.now_iso(), log_round_started=True)
+        app.save_repair_job(job)
+        app.recover_data_repairs()
+        recovered = app.list_task_queue()["items"][0]
+        self.assertEqual(recovered["state"], "resuming")
+        self.assertFalse(recovered["can_cancel"])
+        self.assertTrue(recovered["can_sort"])
+        with self.assertRaises(app.TaskQueueConflict):
+            app.cancel_queued_task(first["job_id"])
+
+        job.update(state="completed", phase="completed")
+        app.save_repair_job(job)
+        second = app.queue_data_repair("sub")
+        stale_request = {**request, "job_id": second["job_id"]}
+        app.cancel_queued_task(second["job_id"])
+        replacement = app.queue_data_repair("sub")
+        app.write_json(app.REQUEST_FILE, [stale_request, *app.read_scan_requests()])
+        with patch.object(app, "repair_subscription_data") as execute:
+            app.run_data_repair_request(stale_request)
+        execute.assert_not_called()
+        app.recover_data_repairs()
+        self.assertEqual([item["id"] for item in app.list_task_queue()["items"]], [replacement["job_id"]])
+        self.assertEqual(app.pop_scan_request()["job_id"], replacement["job_id"])
+
+    def test_queue_endpoints_and_cancelling_last_pending_check(self):
+        scheduled = {"last_run_at": "2026-11-22T00:00:00+00:00"}
+        app.write_json(app.SCHEDULE_FILE, scheduled)
+        first = app.queue_scan()
+        second = app.queue_scan(subscription_id="sub")
+        with patch.dict(os.environ, {"PATH_INFO": "/api/task-queue", "REQUEST_METHOD": "GET"}), \
+             patch.object(app, "emit_json") as emit:
+            app.handle_request()
+            self.assertEqual(emit.call_args.args[0], "200 OK")
+            self.assertEqual([item["id"] for item in emit.call_args.args[1]["items"]],
+                             [first["queue_id"], second["queue_id"]])
+        self.assertEqual(app.pop_scan_request()["queue_id"], first["queue_id"])
+        for check, expected in ((first, "409 Conflict"), (second, "200 OK")):
+            route = f"/api/task-queue/{check['queue_id']}"
+            with patch.dict(os.environ, {"PATH_INFO": route, "REQUEST_METHOD": "DELETE"}), \
+                 patch.object(app, "emit_json") as emit:
+                app.handle_request()
+                self.assertEqual(emit.call_args.args[0], expected)
+        self.assertEqual(app.get_status()["state"], "idle")
+        self.assertEqual(app.get_status()["task_queue_count"], 0)
+        self.assertEqual(app.read_json(app.SCHEDULE_FILE, {}), scheduled)
+        self.assertEqual(app.read_json(app.STATUS_FILE, {})["state"], "queued")
+
+    def test_reordering_waiting_tasks_preserves_other_queue_slots_and_rejects_stale_order(self):
+        first = app.queue_scan()["queue_id"]
+        backfill = {"action": "mteam_id_backfill", "job_id": "backfill", "subscription_id": "sub"}
+        app.write_json(app.REQUEST_FILE, [*app.read_scan_requests(), backfill])
+        video = self.video()
+        repair = app.queue_data_repair("sub", str(video), "ABC-123")["job_id"]
+        second_video = self.video("DEF-456.mp4")
+        resumed = app.queue_data_repair("sub", str(second_video), "DEF-456")
+        resumed["started_at"] = app.now_iso()
+        app.save_repair_job(resumed)
+        last = app.queue_scan(subscription_id="sub")["queue_id"]
+        order = [resumed["job_id"], last, first, repair]
+        with patch.dict(os.environ, {"PATH_INFO": "/api/task-queue/order", "REQUEST_METHOD": "POST"}), \
+             patch.object(app, "read_body", return_value={"order": order}), patch.object(app, "emit_json") as emit:
+            app.handle_request()
+            emit.assert_called_once_with("200 OK", {"order": order})
+        app.recover_data_repairs()
+        self.assertEqual([task["id"] for task in app.list_task_queue()["items"]],
+                         order)
+        self.assertEqual(app.read_scan_requests()[1], backfill)
+        self.assertEqual(app.pop_scan_request()["job_id"], resumed["job_id"])
+        current = app.read_scan_requests()
+        with self.assertRaises(app.TaskQueueConflict):
+            app.reorder_queued_tasks({"order": order})
+        with self.assertRaises(app.TaskQueueConflict):
+            app.reorder_queued_tasks({"order": [first, repair, resumed["job_id"]]})
+        with self.assertRaises(app.AppError):
+            app.reorder_queued_tasks({"order": [first, first]})
+        self.assertEqual(app.read_scan_requests(), current)
+
+    def test_repair_with_priority_retry_is_listed_as_current_and_excluded_from_sort(self):
+        repair = app.queue_data_repair("sub")
+        check = app.queue_scan()["queue_id"]
+        job = app.read_repair_jobs()[repair["job_id"]]
+        job.update(started_at=app.now_iso(), phase="waiting_retry")
+        app.save_repair_job(job)
+        app.write_json(app.MTEAM_LIMIT_FILE, {"repair_job_id": repair["job_id"], "retry_at": app.time.time() + 100})
+        queue = app.list_task_queue()
+        self.assertEqual([task["id"] for task in queue["items"]], [check])
+        current, = queue["active"]
+        self.assertEqual((current["id"], current["state"]), (repair["job_id"], "waiting_retry"))
+        self.assertFalse(current["can_sort"])
+        self.assertFalse(current["can_cancel"])
+        with self.assertRaises(app.TaskQueueConflict):
+            app.reorder_queued_tasks({"order": [check, repair["job_id"]]})
+        self.assertEqual(app.reorder_queued_tasks({"order": [check]}), {"order": [check]})
+
+    def test_queue_history_keeps_recent_completed_checks_and_repairs_after_status_changes(self):
+        def completed(status):
+            return {**status, "state": "completed", "performer": "Actress"}
+
+        video = self.video()
+        with patch.object(app, "_run_poll_once", side_effect=completed):
+            scheduled = app.run_poll("scheduled")
+            checked = app.run_poll("manual", "sub")
+        repair = self.run_job(path=video, code="ABC-123")
+        cancelled = app.queue_data_repair("sub")
+        app.cancel_queued_task(cancelled["job_id"])
+        with patch.object(app, "_run_poll_once", side_effect=lambda status: {**status, "state": "stopped"}):
+            stopped = app.run_poll("manual", "sub")
+        with patch.object(app, "repair_subscription_data", side_effect=app.AppError("模拟修复失败")):
+            failed = self.run_job()
+        # History remains available after the current status changes and the old repair job is pruned.
+        jobs = app.read_repair_jobs()
+        jobs.pop(repair["job_id"])
+        app.write_json(app.DATA_ROOT / "repair-jobs.json", jobs)
+        history = app.list_task_queue()["completed"]
+        self.assertEqual([task["id"] for task in history], [repair["job_id"], checked["run_id"], scheduled["run_id"]])
+        self.assertEqual(history[0]["filename"], video.name)
+        self.assertEqual(history[1]["performer"], "Actress")
+        self.assertEqual(history[2]["trigger"], "scheduled")
+        self.assertTrue(all(task["state"] == "completed" and not task["can_cancel"] for task in history))
+        self.assertFalse({cancelled["job_id"], stopped["run_id"], failed["job_id"]} & {task["id"] for task in history})
+
+    def test_completed_queue_keeps_legacy_entries_within_24_hours_only(self):
+        now = app.datetime.datetime.now(app.datetime.timezone.utc)
+        recent = (now - app.datetime.timedelta(hours=23, minutes=59)).isoformat(timespec="seconds")
+        expired = (now - app.datetime.timedelta(hours=24, minutes=1)).isoformat(timespec="seconds")
+        app.write_json(app.STATUS_FILE, {"state": "completed", "run_id": "legacy-check", "completed_at": recent})
+        for identifier, completed_at in (("recent-repair", recent), ("expired-repair", expired)):
+            app.save_repair_job({"job_id": identifier, "subscription_id": "sub", "performer": "Actress",
+                                 "state": "completed", "completed_at": completed_at})
+        with closing(app.connect_log_database()) as connection, connection:
+            entry = {"id": "old-check", "state": "completed", "completed_at": expired}
+            connection.execute("INSERT INTO completed_queue_tasks VALUES (?, ?, ?)",
+                               (entry["id"], expired, json.dumps(entry)))
+        with patch.dict(os.environ, {"PATH_INFO": "/api/task-queue", "REQUEST_METHOD": "GET"}), \
+             patch.object(app, "emit_json") as emit:
+            app.handle_request()
+            self.assertEqual(emit.call_args.args[0], "200 OK")
+            history = emit.call_args.args[1]["completed"]
+        self.assertEqual({task["id"] for task in history}, {"legacy-check", "recent-repair"})
+
     def test_interrupt_and_recover_preserves_completed_file_and_timer(self):
         first = self.video("ABC-123.mp4", "22222")
         self.video("DEF-456.mp4", "33333")
@@ -356,12 +600,20 @@ class DataRepairTests(unittest.TestCase):
             job = self.run_job()
         self.assertEqual(job["state"], "queued")
         self.assertTrue(job["outcomes"][str(first)]["details_done"])
+        round_id = f"repair-{job['job_id']}"
+        self.assertEqual([entry["message"] for entry in app.get_logs()
+                          if entry["round_id"] == round_id and entry["event"] == "run_separator"],
+                         ["本轮修复开始 · 整订阅修复"])
         app.recover_data_repairs()
         app.recover_data_repairs()
         self.assertEqual(len(app.read_scan_requests()), 1)
         with patch.object(app, "mteam_detail", return_value=self.detail(2)) as details:
             app.run_data_repair_request(app.pop_scan_request(), RepairDownloader())
         self.assertEqual(details.call_args.args[0], "33333")
+        entries = [entry for entry in app.get_logs() if entry["round_id"] == round_id]
+        self.assertIn("repair_resumed", [entry["event"] for entry in entries])
+        self.assertEqual([entry["message"] for entry in entries if entry["event"] == "run_separator"],
+                         ["本轮修复开始 · 整订阅修复", "本轮修复结束 · 整订阅修复 · 完成"])
         self.assertEqual(app.read_json(app.SCHEDULE_FILE, {})["last_run_at"], "2026-11-21T00:00:00+00:00")
         self.assertEqual(app.read_json(app.STATUS_FILE, {})["trigger"], "scheduled")
 
@@ -518,7 +770,7 @@ class DataRepairTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in fetch.call_args_list], [cover_url, screenshot_url])
             self.assertEqual(job["summary"]["covers_downloaded"], 1)
             self.assertEqual(job["summary"]["screenshots_downloaded"], 1)
-            self.assertEqual(dmm_api.call_count, 4)
+            dmm_api.assert_called_once()
             self.assertEqual([call.args[0] for call in details.call_args_list], ["22222"] * 4)
             job = self.run_job(path=target, code="ABC-123")
             self.assertEqual(job["summary"]["image_failed"], 2)
@@ -555,6 +807,37 @@ class DataRepairTests(unittest.TestCase):
         self.assertEqual(job["state"], "completed")
         dmm_api.assert_called_once_with("/dmm/dmmInfo", "token", {"dmmCode": dmm_code}, multipart=True)
         self.assertEqual({item["source_name"] for item in app.list_actresses()}, {"楓カレン", "新ありな"})
+
+    def test_repair_api_cache_setting_reuses_fresh_responses_and_refreshes_stale_or_disabled(self):
+        target = self.video(identifier="22222")
+        dmm_code = "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=abc123/"
+        detail = {"data": {**self.detail(2), "dmmCode": dmm_code}}
+        dmm = {"data": {"picData": "https://example.com/sample.jpg", "actressList": ["测试演员"]}}
+        expected_endpoints = ["/torrent/detail", "/dmm/dmmInfo"]
+        with patch.object(app, "mteam_json", side_effect=lambda path, *_args, **_kwargs: {
+            "/torrent/detail": detail, "/dmm/dmmInfo": dmm,
+        }[path]) as request:
+            self.assertTrue(app.public_settings()["repair_use_api_cache"])
+            self.assertEqual(self.run_job()["summary"]["refreshed"], 1)
+            self.assertEqual([call.args[0] for call in request.call_args_list], expected_endpoints)
+            self.assertTrue(app.save_settings({"debug_mode": True})["repair_use_api_cache"])
+            request.reset_mock()
+            self.assertEqual(self.run_job(path=target, code="ABC-123")["summary"]["refreshed"], 1)
+            request.assert_not_called()
+            headings = [entry["message"].splitlines()[0] for entry in app.get_logs()
+                        if entry["event"] == "debug_http_response"]
+            for endpoint in expected_endpoints:
+                self.assertTrue(any(f"{endpoint} · HTTP 200(缓存)" in heading for heading in headings))
+            with closing(app.connect_video_database()) as connection, connection:
+                connection.execute("UPDATE mteam_detail_cache SET checked_at=0")
+                connection.execute("UPDATE dmm_screenshot_catalog SET checked_at=0")
+            self.assertEqual(self.run_job()["summary"]["refreshed"], 1)
+            self.assertEqual([call.args[0] for call in request.call_args_list], expected_endpoints)
+            request.reset_mock()
+            self.assertFalse(app.save_settings({"repair_use_api_cache": False})["repair_use_api_cache"])
+            self.assertFalse(app.save_settings({"debug_mode": False})["repair_use_api_cache"])
+            self.assertEqual(self.run_job()["summary"]["refreshed"], 1)
+            self.assertEqual([call.args[0] for call in request.call_args_list], expected_endpoints)
 
     def test_repair_saves_distinct_cover_urls_per_file_and_sqlite(self):
         first = self.video("ABC-123 one.mp4", "22222")

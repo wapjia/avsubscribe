@@ -2,6 +2,8 @@ import base64
 import io
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -9,6 +11,7 @@ import tempfile
 import unittest
 import urllib.error
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from email.message import Message
 from importlib.util import find_spec
 from pathlib import Path
@@ -76,6 +79,23 @@ class CoverFetchTests(unittest.TestCase):
             with patch.object(cover_images, "MAX_BYTES", 16), self.assertRaisesRegex(ValueError, "12 MiB"):
                 cover_images.fetch("https://public.test/stream.png")
             responses[-1].read1.assert_not_called()
+
+    def test_mteam_referer_is_sent_only_to_the_mteam_image_host(self):
+        connection = Mock()
+        connection.getresponse.side_effect = [
+            self.response(302, {"Location": "https://img.m-team.cc/next.png"}),
+            self.response(302, {"Location": "https://other.test/cover.png"}),
+            self.response(chunks=[PNG]),
+            self.response(chunks=[PNG]),
+        ]
+        with patch.object(socket, "getaddrinfo", side_effect=self.resolver), \
+             patch.object(cover_images.http.client, "HTTPSConnection", return_value=connection):
+            self.assertEqual(cover_images.fetch("https://img.m-team.cc/cover.png", mteam_id="1290647"), (".png", PNG))
+            self.assertEqual(cover_images.fetch("https://img.m-team.cc.example.test/cover.png", mteam_id="1290647"), (".png", PNG))
+        headers = [request.kwargs["headers"] for request in connection.request.call_args_list]
+        referer = "https://kp.m-team.cc/detail/1290647"
+        self.assertEqual([header.get("Referer") for header in headers], [referer, referer, None, None])
+        self.assertTrue(all(set(header) <= {"Accept", "Referer"} for header in headers))
 
     def test_conditional_image_download_reuses_only_the_verified_redirect_target(self):
         url = "https://public.test/image.png"
@@ -612,16 +632,25 @@ class CoverLibraryTests(unittest.TestCase):
             connection.close()
 
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
-    def test_poster_crops_rightmost_47_percent_at_original_height(self):
+    def test_poster_crops_only_landscape_covers_at_original_height(self):
         from PIL import Image
 
-        cover = Image.new("RGB", (200, 40), "red")
-        cover.paste("blue", (106, 0, 200, 40))
-        source = io.BytesIO()
-        cover.save(source, "PNG")
-        with Image.open(io.BytesIO(cover_images.crop_poster(source.getvalue(), ".png"))) as poster:
-            self.assertEqual(poster.size, (94, 40))
-            self.assertEqual(poster.getextrema(), ((0, 0), (0, 0), (255, 255)))
+        renderers = [cover_images.crop_poster]
+        if shutil.which("ffmpeg"):
+            renderers.append(cover_images.crop_poster_ffmpeg)
+        for width, height, expected_width in ((200, 40, 94), (60, 90, 60), (60, 60, 60)):
+            cover = Image.new("RGB", (width, height), "red")
+            cover.paste("blue", (width // 2, 0, width, height))
+            source = io.BytesIO()
+            cover.save(source, "PNG")
+            for render in renderers:
+                with self.subTest(renderer=render.__name__, size=cover.size):
+                    with Image.open(io.BytesIO(render(source.getvalue(), ".png"))) as poster:
+                        self.assertEqual(poster.size, (expected_width, height))
+                        if width > height:
+                            self.assertEqual(poster.getextrema(), ((0, 0), (0, 0), (255, 255)))
+                        else:
+                            self.assertEqual(poster.tobytes(), cover.tobytes())
 
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
     def test_poster_stamps_multiple_video_labels_without_changing_source_cover(self):
@@ -635,40 +664,214 @@ class CoverLibraryTests(unittest.TestCase):
             original, ".png", labels=["内嵌中文", "外挂中文", "4K", "1080P", "4K"],
         )
         with Image.open(io.BytesIO(poster_data)) as poster:
-            self.assertEqual(poster.size, (188, 240))
+            self.assertEqual(poster.size, (1024, 1307))
             poster = poster.convert("RGB")
             self.assertEqual(poster.getpixel((0, 0)), (0, 0, 128))
-            self.assertNotEqual(poster.getpixel((12, 12)), (0, 0, 128))
+            self.assertNotEqual(poster.getpixel((32, 32)), (0, 0, 128))
             self.assertEqual(poster.getpixel((poster.width - 3, poster.height - 3)), (0, 0, 128))
         self.assertEqual(source.getvalue(), original)
 
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
+    def test_poster_watermark_position_supports_all_four_corners(self):
+        from PIL import Image, ImageChops
+
+        source = io.BytesIO()
+        Image.new("RGB", (800, 1200), (24, 24, 24)).save(source, "PNG")
+        for position, expected_corner in (
+            ("top_left", "top_left"), ("top_right", "top_right"),
+            ("bottom_left", "bottom_left"), ("bottom_right", "bottom_right"),
+        ):
+            with self.subTest(position=position):
+                data = cover_images.crop_poster(source.getvalue(), ".png", ["4K"], position=position)
+                with Image.open(io.BytesIO(data)) as poster:
+                    poster = poster.convert("RGB")
+                    diff = ImageChops.difference(poster, Image.new("RGB", poster.size, (24, 24, 24)))
+                    left, top, right, bottom = diff.getbbox()
+                    if expected_corner.endswith("right"):
+                        self.assertGreater(left, poster.width // 2)
+                    else:
+                        self.assertLess(right, poster.width // 2)
+                    if expected_corner.startswith("bottom"):
+                        self.assertGreater(top, poster.height // 2)
+                    else:
+                        self.assertLess(bottom, poster.height // 2)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
+    def test_watermarks_share_horizontal_row_at_configured_corner(self):
+        from PIL import Image, ImageChops
+
+        source = io.BytesIO()
+        Image.new("RGB", (800, 1200), (24, 24, 24)).save(source, "PNG")
+        positions = {"language": "top_left", "resolution": "top_left", "year": "top_left"}
+        one = cover_images.crop_poster(source.getvalue(), ".png", ["4K"], position=positions)
+        together = cover_images.crop_poster(source.getvalue(), ".png", ["4K", "2025"], position=positions)
+        separate = cover_images.crop_poster(
+            source.getvalue(), ".png", ["4K", "2025"],
+            position={"language": "top_left", "resolution": "top_left", "year": "bottom_right"},
+        )
+        with Image.open(io.BytesIO(one)) as single, \
+             Image.open(io.BytesIO(together)) as same_corner, \
+             Image.open(io.BytesIO(separate)) as split:
+            single_box = ImageChops.difference(
+                single.convert("RGB"), Image.new("RGB", single.size, (24, 24, 24)),
+            ).getbbox()
+            same_box = ImageChops.difference(
+                same_corner.convert("RGB"), Image.new("RGB", same_corner.size, (24, 24, 24)),
+            ).getbbox()
+            split_box = ImageChops.difference(
+                split.convert("RGB"), Image.new("RGB", split.size, (24, 24, 24)),
+            ).getbbox()
+        self.assertGreater(same_box[2] - same_box[0], single_box[2] - single_box[0])
+        self.assertLess(same_box[3], single_box[3] + 5)
+        self.assertGreater(split_box[3], same_box[3] + 100)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
     def test_poster_labels_keep_jpeg_output_valid(self):
-        from PIL import Image
+        from PIL import Image, JpegImagePlugin
 
         cover = Image.new("RGB", (400, 240), "navy")
         source = io.BytesIO()
         cover.save(source, "JPEG")
-        result = cover_images.crop_poster(source.getvalue(), ".jpg", labels=["4K"])
+        result = cover_images.crop_poster(source.getvalue(), ".jpg", labels=["4K", "2025"])
         self.assertEqual(cover_images.image_extension(result), ".jpg")
         with Image.open(io.BytesIO(result)) as poster:
             self.assertEqual(poster.mode, "RGB")
-            self.assertEqual(poster.size, (188, 240))
+            self.assertEqual(poster.size, (1024, 1307))
+            self.assertEqual(JpegImagePlugin.get_sampling(poster), 0)
 
-    def test_ffmpeg_fallback_uses_packaged_label_png_overlays(self):
-        completed = subprocess.CompletedProcess([], 0, stdout=PNG, stderr=b"")
+    def check_poster_label_scale(self, crop, expected_reference_height):
+        from PIL import Image, ImageChops
+
+        measurements = []
+        background = (24, 24, 24)
+        for cover_size, poster_size in (((800, 538), (1024, 1465)), ((2183, 1468), (1026, 1468))):
+            source = io.BytesIO()
+            Image.new("RGB", cover_size, background).save(source, "PNG")
+            with Image.open(io.BytesIO(crop(source.getvalue(), ".png", ["内嵌中文", "4K"]))) as poster:
+                self.assertEqual(poster.size, poster_size)
+                diff = ImageChops.difference(poster.convert("RGB"), Image.new("RGB", poster.size, background))
+                left, top, right, bottom = diff.getbbox()
+                measurements.append(tuple(value * 376 / poster.width for value in
+                                          (left, top, right - left, bottom - top)))
+        self.assertAlmostEqual(measurements[0][3], expected_reference_height, delta=0.3)
+        for small, large in zip(*measurements):
+            self.assertAlmostEqual(small, large, delta=0.5)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
+    def test_poster_labels_and_margins_scale_with_the_image(self):
+        self.check_poster_label_scale(cover_images.crop_poster, 35.2)
+
+    @unittest.skipUnless(find_spec("PIL") and shutil.which("ffmpeg"), "FFmpeg and Pillow required to inspect overlay pixels")
+    def test_ffmpeg_poster_labels_and_margins_scale_with_the_image(self):
+        self.check_poster_label_scale(cover_images.crop_poster_ffmpeg, 35.2)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
+    def test_resolution_colors_and_year_background_on_a_ready_poster(self):
+        from PIL import Image
+
+        source = io.BytesIO()
+        base = Image.new("RGB", (379, 538))
+        base.paste((240, 240, 240), (0, 0, 379, 269))
+        base.paste((16, 16, 16), (0, 269, 379, 538))
+        base.save(source, "PNG")
+        labels = ["4K", "1080P", "2025", "2026"]
+        renderers = [cover_images.crop_poster]
+        if shutil.which("ffmpeg"):
+            renderers.append(cover_images.crop_poster_ffmpeg)
+        for render in renderers:
+            with self.subTest(renderer=render.__name__):
+                for position, background in (("top_left", 240), ("bottom_left", 16)):
+                    data = render(source.getvalue(), ".png", labels, position)
+                    with Image.open(io.BytesIO(data)) as image:
+                        poster = image.convert("RGB")
+                        self.assertAlmostEqual(poster.width / poster.height, 379 / 538, delta=0.002)
+                        badges = cover_images.poster_badges(*poster.size, [(label, position) for label in labels])
+                        orange, green, gray, _ = [poster.getpixel((badge.x + 4, badge.y + badge.height // 2)) for badge in badges]
+                        self.assertGreater(orange[0], orange[1] + 80)
+                        self.assertGreater(orange[1], orange[2] + 80)
+                        self.assertGreater(green[1], green[0] + 100)
+                        for value, matte in zip(gray, cover_images.YEAR_LABEL_COLORS[0]):
+                            self.assertAlmostEqual(value, round((matte * 214 + background * 41) / 255), delta=2)
+
+    def test_watermark_preview_renders_bundled_poster_with_requested_controls(self):
+        self.enterContext(patch.object(app, "WEB_ROOT", Path(__file__).resolve().parents[1] / "app" / "www"))
+        expected = (app.WEB_ROOT / "poster-labels" / "preview-poster.png").read_bytes()
+        self.assertEqual(app.render_poster_watermark_preview(""), expected)
+        with patch.dict(os.environ, {"PATH_INFO": "/api/poster-watermark-preview", "REQUEST_METHOD": "GET",
+                                     "QUERY_STRING": "resolution=bottom_right&resolution_label=1080P&year=top_left"}), \
+             patch.object(app, "emit") as emit, patch.object(cover_images, "crop_poster", return_value=PNG) as render:
+            app.handle_request()
+        render.assert_called_once_with(expected, ".png", ["1080P", "2025"],
+                                       {"resolution": "bottom_right", "year": "top_left"}, already_cropped=True)
+        emit.assert_called_once_with("200 OK", "image/png", PNG)
+        for query in ("resolution_label=720P", "year=center"):
+            with self.subTest(query=query), self.assertRaises(app.AppError):
+                app.render_poster_watermark_preview(query)
+
+    @unittest.skipUnless(find_spec("PIL") and shutil.which("ffmpeg"), "FFmpeg and Pillow required to inspect overlay pixels")
+    def test_ffmpeg_poster_has_separate_rounded_badges_with_readable_glyphs(self):
+        from PIL import Image, ImageChops
+
+        source = io.BytesIO()
+        background = (24, 24, 24)
+        Image.new("RGB", (800, 538), background).save(source, "PNG")
+        labels = ["外挂中文", "4K", "1080P", "2026"]
+        for corner in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            with self.subTest(corner=corner):
+                data = cover_images.crop_poster_ffmpeg(source.getvalue(), ".png", labels, corner)
+                with Image.open(io.BytesIO(data)) as rendered:
+                    poster = rendered.convert("RGB")
+                width, height = poster.size
+                changes = ImageChops.difference(poster, Image.new("RGB", poster.size, background))
+                box = changes.getbbox()
+                margin_x, margin_y = round(width * 0.025), round(height * 0.02)
+                if corner.endswith("left"):
+                    self.assertEqual(box[0], margin_x)
+                else:
+                    self.assertEqual(box[2], width - margin_x)
+                if corner.startswith("top"):
+                    self.assertEqual(box[1], margin_y)
+                else:
+                    self.assertEqual(box[3], height - margin_y)
+                # Badge widths follow the rendered text, leaving equal blank space on either side.
+                y = (box[1] + box[3]) // 2
+                runs = []
+                for x in range(width):
+                    if poster.getpixel((x, y)) != background:
+                        if not runs or x > runs[-1][-1] + 1:
+                            runs.append([])
+                        runs[-1].append(x)
+                self.assertEqual(len(runs), 4)
+                self.assertTrue(all(b[0] - a[-1] > 8 for a, b in zip(runs, runs[1:])))
+                self.assertEqual(poster.getpixel((box[0], box[1])), background)
+                self.assertLess(len(runs[1]), len(runs[2]))
+                padding = []
+                for run in runs:
+                    text = poster.crop((run[0], box[1] + 10, run[-1] + 1, box[3] - 12))
+                    ink = text.convert("L").point(lambda value: 255 if value >= 249 else 0)
+                    self.assertGreater(ink.histogram()[255], 100)
+                    left, _, right, _ = ink.getbbox()
+                    padding.extend((left, text.width - right))
+                self.assertGreater(min(padding), 10)
+                self.assertLessEqual(max(padding) - min(padding), 3)
+
+        # Changing the digits changes the visible glyphs rather than drawing the same missing-glyph boxes.
+        first = cover_images.crop_poster_ffmpeg(source.getvalue(), ".png", ["2026"], "bottom_left")
+        second = cover_images.crop_poster_ffmpeg(source.getvalue(), ".png", ["2025"], "bottom_left")
+        with Image.open(io.BytesIO(first)) as a, Image.open(io.BytesIO(second)) as b:
+            self.assertIsNotNone(ImageChops.difference(a.convert("RGB"), b.convert("RGB")).getbbox())
+
+    def test_bundled_watermark_font_is_in_app(self):
+        self.assertTrue(cover_images.POSTER_LABEL_FONT.is_file())
+        self.assertTrue(cover_images.POSTER_LABEL_FONT.with_name("OFL.txt").is_file())
+
+    def test_ffmpeg_fallback_includes_process_error_in_failure_message(self):
+        failure = subprocess.CalledProcessError(1, ["ffmpeg"], stderr=b"test filter failure")
         with patch.dict(sys.modules, {"PIL": None}), \
              patch.object(cover_images.shutil, "which", return_value="ffmpeg"), \
-             patch.object(cover_images.subprocess, "run", return_value=completed) as run:
-            self.assertEqual(
-                cover_images.crop_poster(PNG, ".png", labels=["内嵌中文", "4K"]),
-                PNG,
-            )
-        command = run.call_args.args[0]
-        self.assertIn("-filter_complex", command)
-        self.assertIn("-map", command)
-        self.assertTrue(any(value.endswith("embedded-zh.png") for value in command))
-        self.assertTrue(any(value.endswith("4k.png") for value in command))
+             patch.object(cover_images.subprocess, "run", side_effect=failure):
+            with self.assertRaisesRegex(ValueError, "test filter failure"):
+                cover_images.crop_poster(PNG, ".png", labels=["4K"])
 
     def test_poster_tags_are_derived_from_video_rank_in_its_directory(self):
         root = self.root
@@ -686,15 +889,62 @@ class CoverLibraryTests(unittest.TestCase):
             app.local_poster_labels(rows, root, resolution_watermark=False),
             ["内嵌中文", "外挂中文"],
         )
+        self.assertEqual(
+            app.local_poster_labels(rows, root, release_date="2025/02/18"),
+            ["内嵌中文", "外挂中文", "4K", "1080P", "2025"],
+        )
+        self.assertEqual(
+            app.local_poster_labels(rows, root, year_watermark=False, release_date="2025-02-18"),
+            ["内嵌中文", "外挂中文", "4K", "1080P"],
+        )
+        self.assertEqual(app.dmm_release_year({"data": {"releaseDate": "2025-02-18"}}), "2025")
+        self.assertEqual(app.dmm_release_year({"data": {"releaseDate": "not-a-date"}}), "")
+        self.assertEqual(app.dmm_release_year({"data": {"releaseDate": "2100-02-18"}}), "")
+        self.assertTrue(cover_images.watermark_label_supported("外挂中文"))
+        self.assertTrue(cover_images.watermark_label_supported("4K"))
+        self.assertTrue(cover_images.watermark_label_supported("2025"))
+        self.assertFalse(cover_images.watermark_label_supported("2100"))
 
-    def test_poster_generation_version_encodes_both_watermark_settings(self):
+    def test_poster_generation_version_encodes_all_watermark_settings_and_year(self):
         self.assertEqual(
             len({
-                app.poster_generation_version(language, resolution)
+                app.poster_generation_version(language, resolution, year_watermark=year)
                 for language in (False, True)
                 for resolution in (False, True)
+                for year in (False, True)
             }),
-            4,
+            8,
+        )
+        self.assertEqual(
+            len({
+                app.poster_generation_version(language, resolution, position, year)
+                for language in (False, True)
+                for resolution in (False, True)
+                for year in (False, True)
+                for position in ("top_left", "top_right", "bottom_left", "bottom_right")
+            }),
+            32,
+        )
+        self.assertEqual(
+            len({
+                app.poster_generation_version(
+                    language, resolution, year_watermark=year,
+                    language_position=language_position,
+                    resolution_position=resolution_position,
+                    year_position=year_position,
+                )
+                for language in (False, True)
+                for resolution in (False, True)
+                for year in (False, True)
+                for language_position in ("top_left", "top_right", "bottom_left", "bottom_right")
+                for resolution_position in ("top_left", "top_right", "bottom_left", "bottom_right")
+                for year_position in ("top_left", "top_right", "bottom_left", "bottom_right")
+            }),
+            512,
+        )
+        self.assertNotEqual(
+            app.poster_generation_version(release_date="2025/01/01"),
+            app.poster_generation_version(release_date="2024/01/01"),
         )
 
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
@@ -723,6 +973,8 @@ class CoverLibraryTests(unittest.TestCase):
         metadata = ET.parse(nfo)
         self.assertEqual(metadata.findtext("fansrt"), "fansrt.png")
         self.assertEqual(metadata.findtext("poster"), "poster.png")
+        self.assertEqual(metadata.findtext("backdrop"), "fansrt.png")
+        self.assertEqual(metadata.findtext("clearlogo"), "fansrt.png")
         self.assertEqual(metadata.findtext("screenshots/screenshot"), "screenshot-1.png")
         self.assertEqual(metadata.findtext("director"), "Director")
 
@@ -741,9 +993,38 @@ class CoverLibraryTests(unittest.TestCase):
              patch.object(cover_images, "crop_poster", return_value=PNG) as crop:
             self.sync("a", rows)
             self.sync("a", rows)
-        crop.assert_called_once_with(PNG, ".png", labels=["内嵌中文", "1080P"])
+        crop.assert_called_once_with(
+            PNG, ".png", labels=["内嵌中文", "1080P"],
+            position={"language": "top_left", "resolution": "top_left", "year": "top_left"},
+        )
         fetch.assert_not_called()
         self.assertEqual((video.parent / "fansrt.png").read_bytes(), PNG)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
+    def test_missing_poster_is_regenerated_even_if_cover_refresh_fails(self):
+        from PIL import Image
+
+        rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/cover")
+        source = io.BytesIO()
+        cover = Image.new("RGB", (200, 80), "red")
+        cover.paste("blue", (106, 0, 200, 80))
+        cover.save(source, "PNG")
+        with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", source.getvalue()))):
+            self.sync("a", rows, poster_language_watermark=False, poster_resolution_watermark=False)
+        poster = video.parent / "poster.png"
+        poster.unlink()
+        with patch.object(cover_images, "fetch_image", side_effect=cover_images.ImageHTTPError(403)) as fetch:
+            app.sync_subscription_covers(
+                self.subscriptions[0], rows, self.records,
+                {"poster_language_watermark": False, "poster_resolution_watermark": False}, refresh=True,
+            )
+        fetch.assert_called_once()
+        with Image.open(poster) as image:
+            self.assertEqual(image.size, (94, 80))
+            self.assertEqual(image.getextrema(), ((0, 0), (0, 0), (255, 255)))
+        self.assertEqual((video.parent / "fansrt.png").read_bytes(), source.getvalue())
+        app.attach_local_cover_addresses("a", rows)
+        self.assertIn("/poster-image?v=", rows[0]["poster_image"])
 
     def test_old_flat_media_directory_uses_distinct_artwork_names(self):
         _, first = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/abc")
@@ -853,7 +1134,8 @@ class CoverLibraryTests(unittest.TestCase):
             request.assert_called_once_with({"base_info": {"ジャンル": "映画"}, "series": "シリーズ名", "text_data": "旧説明", "title": "映画名"},
                                             "test-key", "eastasia")
             source["textData"] = "新説明"
-            app.sync_subscription_covers(self.subscriptions[0], rows, self.records, config, refresh=True)
+            app.sync_subscription_covers(self.subscriptions[0], rows, self.records,
+                                         {**config, "repair_use_api_cache": False}, refresh=True)
             request.assert_called_with({"text_data": "新説明"}, "test-key", "eastasia")
             self.assertEqual(request.call_count, 2)
         gallery = app.get_local_gallery("a", "ABC-123")
@@ -905,6 +1187,59 @@ class CoverLibraryTests(unittest.TestCase):
         nfo = ET.parse(path.with_suffix(".nfo"))
         self.assertEqual(nfo.findtext("title"), gallery["title"])
         self.assertEqual(nfo.findtext("plot"), gallery["text_data"])
+        self.assertEqual(nfo.findtext("actor/name"), "彩月七绪")
+
+    def test_sync_updates_existing_nfo_cast_and_indents_xml_without_rewriting_on_next_check(self):
+        rows, video = self.index("a", "IPZZ-180", "1287173", [1, 2, 2])
+        metadata = self.records["a"]["IPZZ-180"]["local_files"][str(video)]
+        metadata["dmm_code"] = DMM_CODE
+        app.save_actress_translation({"source_name": "桜空もも", "chinese_name": "樱空桃"}, create=True)
+        with closing(app.connect_video_database()) as connection, connection:
+            connection.execute(
+                """INSERT INTO dmm_screenshot_catalog (dmm_code, urls_json, checked_at, base_info_json, base_info_zh_json)
+                   VALUES (?, '[]', ?, ?, ?)""",
+                (DMM_CODE, app.time.time(), json.dumps({"出演者": "桜空もも, 出演者乙"}),
+                 json.dumps({"演员": "其他译名，演员乙"})),
+            )
+        nfo = video.with_suffix(".nfo")
+        nfo.write_text(
+            '<movie><title>已缓存标题</title><actor><name>出演者乙</name><tmdbid>21</tmdbid></actor>'
+            '<actor><name>桜空もも</name><role>演员资料</role><tmdbid>42</tmdbid></actor>'
+            '<actor><name>额外演员</name></actor><uniqueid type="mteam">1287173</uniqueid><!--保留--></movie>',
+            encoding="utf-8",
+        )
+        with patch.object(azure_translator, "translate_metadata") as translate:
+            self.sync("a", rows)
+            translate.assert_not_called()
+        root = ET.parse(nfo)
+        self.assertEqual([node.text for node in root.findall("actor/name")], ["演员乙", "樱空桃", "额外演员"])
+        actor = root.find("actor[tmdbid='42']")
+        self.assertEqual(actor.findtext("name"), "樱空桃")
+        self.assertEqual(actor.findtext("role"), "演员资料")
+        self.assertEqual(root.findtext("title"), "已缓存标题")
+        formatted = nfo.read_text(encoding="utf-8")
+        self.assertIn("\n  <actor>\n    <name>樱空桃</name>\n", formatted)
+        self.assertIn("\n  <!--保留-->\n", formatted)
+        self.assertTrue(formatted.endswith("</movie>\n"))
+        written = nfo.stat().st_mtime_ns
+        self.sync("a", rows)
+        self.assertEqual(nfo.stat().st_mtime_ns, written)
+
+        nfo.write_text(re.sub(r">\s+<", "><", formatted), encoding="utf-8")
+        self.sync("a", rows)
+        self.assertEqual(nfo.read_text(encoding="utf-8"), formatted)
+
+    def test_repairs_existing_actor_names_without_a_dmm_catalog_entry(self):
+        rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1])
+        app.save_actress_translation({"source_name": "桜空もも", "chinese_name": "樱空桃"}, create=True)
+        nfo = video.with_suffix(".nfo")
+        nfo.write_text('<movie><uniqueid type="mteam">10001</uniqueid>'
+                       '<actor><name>桜空もも</name><tmdbid>42</tmdbid></actor></movie>', encoding="utf-8")
+        app.sync_subscription_covers(self.subscriptions[0], rows, self.records, {}, refresh=True,
+                                     allowed_sources={("a", str(video))})
+        root = ET.parse(nfo)
+        self.assertEqual(root.findtext("actor/name"), "樱空桃")
+        self.assertEqual(root.findtext("actor/tmdbid"), "42")
 
     def test_nfo_sync_respects_file_scope_and_preserves_invalid_nfo(self):
         _, first = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/cover")
@@ -1273,7 +1608,43 @@ class CoverLibraryTests(unittest.TestCase):
             dmm_api.assert_called_once_with("/dmm/dmmInfo", "token", {"dmmCode": DMM_CODE}, multipart=True)
             self.assertEqual(metadata["dmm_code"], DMM_CODE)
 
-    def test_cover_403_falls_back_to_dmm_full_cover_and_reuses_saved_source(self):
+    def test_cover_prefers_dmm_pic1_and_replaces_a_saved_mteam_cover_once(self):
+        detail_cover = "https://example.com/detail-cover.jpg"
+        full_cover = "https://example.com/dmm-full-cover.jpg"
+        rows, path = self.index("a", "ABC-123", "10001", [1, 2, 1], detail_cover)
+        with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))) as fetch:
+            self.sync("a", rows)
+            self.records["a"]["ABC-123"]["local_files"][str(path)].update(dmm_code=DMM_CODE, dmm_detail_checked=True)
+            with patch.object(app, "mteam_json", return_value={"data": {"pic1": full_cover, "picData": ""}}) as catalog:
+                self.sync("a", rows, mteam_token="token")
+                self.sync("a", rows, mteam_token="token")
+            catalog.assert_called_once()
+            self.assertEqual(fetch.call_args_list, [call(detail_cover), call(full_cover)])
+        with closing(app.connect_video_database()) as connection:
+            self.assertEqual(connection.execute("SELECT source_url FROM local_video_covers").fetchone()[0], full_cover)
+
+    def test_no_dmm_cover_falls_back_to_first_detail_image(self):
+        first, second = "https://example.com/first.jpg", "https://example.com/second.jpg"
+        for number, dmm_code, response in (
+            ("ABC-123", DMM_CODE, {"data": {"pic1": None, "pic2": "https://example.com/thumbnail.jpg"}}),
+            ("DEF-456", DMM_CODE + "-missing", {"data": None}),
+            ("GHI-789", "", None),
+        ):
+            with self.subTest(number=number):
+                rows, path = self.index("a", number, "10001", [1, 2, 1])
+                detail = {"dmmCode": dmm_code, "imageList": [first, second]}
+                with patch.object(app, "mteam_detail", return_value=detail), \
+                     patch.object(app, "mteam_search", return_value=[]), \
+                     patch.object(app, "mteam_json", return_value=response) as catalog, \
+                     patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))) as fetch:
+                    self.sync("a", [row for row in rows if row["code"] == number], mteam_token="token")
+                self.assertEqual(fetch.call_args_list, [call(first), call(second)])
+                self.assertEqual(catalog.call_count, int(bool(dmm_code)))
+                self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
+                with closing(app.connect_video_database()) as connection:
+                    self.assertEqual(connection.execute("SELECT source_url FROM local_video_covers WHERE code=?", (number,)).fetchone()[0], first)
+
+    def test_dmm_cover_403_falls_back_to_mteam_and_reuses_saved_source(self):
         detail_cover = "https://example.com/detail-cover.jpg"
         full_cover = "https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/ipzz00079/ipzz00079pl.jpg"
         rows, path = self.index("a", "IPZZ-079", "1294644", [1, 2, 2], detail_cover)
@@ -1285,11 +1656,50 @@ class CoverLibraryTests(unittest.TestCase):
              patch.object(cover_images, "fetch_image", side_effect=[cover_images.ImageHTTPError(403), ImageResponse((".png", PNG))]) as fetch:
             self.sync("a", rows, mteam_token="token")
             self.sync("a", rows, mteam_token="token")
-        self.assertEqual(fetch.call_args_list, [call(detail_cover), call(full_cover)])
+        self.assertEqual(fetch.call_args_list, [call(full_cover), call(detail_cover)])
         catalog.assert_called_once()
         self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
         self.assertTrue((path.parent / "poster.png").is_file())
         self.assertFalse(any(entry["event"] == "local_cover_write_failed" for entry in app.get_logs()))
+
+    def test_cover_uses_dmm_gallery_cover_when_pic1_is_null_and_mteam_returns_403(self):
+        first = "https://img.m-team.cc/cover.jpg"
+        small = "https://pics.dmm.co.jp/mono/movie/adult/ymdd173so/ymdd173sops.jpg"
+        full = small.replace("sops.jpg", "sopl.jpg")
+        shot = "https://pics.dmm.co.jp/digital/video/ymdd00173/ymdd00173-1.jpg"
+        response = {"data": {"pic1": None, "pic2": None, "picData": f"{shot},{small}"}}
+        rows, path = self.index("a", "YMDD-173", "1290647", [1, 2, 1], first)
+        self.records["a"]["YMDD-173"]["local_files"][str(path)].update(dmm_code=DMM_CODE, dmm_detail_checked=True)
+        for failed_full_cover in (False, True):
+            with self.subTest(failed_full_cover=failed_full_cover):
+                (path.parent / "fansrt.png").unlink(missing_ok=True)
+
+                def fetch(url, **_):
+                    if url == first or (url == full and failed_full_cover):
+                        raise cover_images.ImageHTTPError(403 if url == first else 404)
+                    return ImageResponse((".png", PNG))
+
+                with patch.object(app, "mteam_json", return_value=response), \
+                     patch.object(app, "sync_video_screenshots", return_value=(0, 0, 0)), \
+                     patch.object(cover_images, "fetch_image", side_effect=fetch) as download:
+                    self.sync("a", rows, mteam_token="token")
+                    self.sync("a", rows, mteam_token="token")
+                self.assertEqual(download.call_args_list, [call(first, mteam_id="1290647"), call(full)]
+                                 + ([call(small)] if failed_full_cover else []))
+                self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
+                self.assertTrue((path.parent / "poster.png").is_file())
+        self.assertFalse(any(entry["event"] == "local_cover_write_failed" for entry in app.get_logs()))
+
+    def test_cover_and_screenshot_pass_the_id_of_their_mteam_source(self):
+        cover = "https://img.m-team.cc/cover.jpg"
+        shot = "https://img.m-team.cc/shot.jpg"
+        rows, path = self.index("a", "ABC-123", "10001", [1, 2, 1], cover)
+        self.records["a"]["ABC-123"]["local_files"][str(path)].update(
+            cover_source_mteam_id="10002", screenshot_urls=[shot], screenshot_source_mteam_id="10003",
+        )
+        with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))) as fetch:
+            self.sync("a", rows)
+        self.assertEqual(fetch.call_args_list, [call(cover, mteam_id="10002"), call(shot, mteam_id="10003")])
 
     def test_missing_dmm_code_searches_same_number_alternate_mteam_ids(self):
         metadata = {"id": "1294644"}
@@ -1307,7 +1717,7 @@ class CoverLibraryTests(unittest.TestCase):
             )
             self.assertEqual(metadata["dmm_code"], DMM_CODE)
             self.assertEqual(metadata["dmm_source_mteam_id"], "1295000")
-            self.assertEqual(screenshots, ([DMM_SAMPLES + "-1.jpg"], DMM_CODE))
+            self.assertEqual(screenshots, ([DMM_SAMPLES + "-1.jpg"], DMM_CODE, "1295000"))
             app.select_screenshot_urls(
                 [(metadata, "女优甲")], "token", details, lambda dmm_code: [DMM_SAMPLES + "-1.jpg"], "IPZZ-079",
             )
@@ -1440,14 +1850,14 @@ class CoverLibraryTests(unittest.TestCase):
         emit.assert_called_once_with("200 OK", "image/png", PNG, download_filename="ABC-123-cover.png")
 
     def test_remote_cover_download_uses_indexed_video_metadata_and_ignores_supplied_url(self):
-        _rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/full")
+        _rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://img.m-team.cc/full")
         app.write_json(app.RECORDS_FILE, self.records)
         endpoint = "/api/subscriptions/a/videos/ABC-123/cover-download"
         with patch.dict(os.environ, {"PATH_INFO": endpoint, "REQUEST_METHOD": "POST"}), \
              patch.object(app, "read_body", return_value={"path": str(video), "url": "https://example.com/ignored"}), \
              patch.object(cover_images, "fetch", return_value=(".png", PNG)) as fetch, patch.object(app, "emit") as emit:
             app.handle_request()
-        fetch.assert_called_once_with("https://example.com/full")
+        fetch.assert_called_once_with("https://img.m-team.cc/full", mteam_id="10001")
         emit.assert_called_once_with("200 OK", "image/png", PNG, download_filename="ABC-123-cover.png")
         with self.assertRaisesRegex(app.AppError, "订阅目录"):
             app.get_subscription_cover_download("a", "ABC-123", str(self.root / "outside.mp4"))
@@ -1467,3 +1877,19 @@ class CoverLibraryTests(unittest.TestCase):
             fetch.assert_called_once_with(first)
         self.assertTrue((directory / "screenshot-1.png").exists())
         self.assertEqual(app.get_local_cover_image("a", "ABC-123"), ("image/png", PNG))
+
+    def test_screenshot_http_failure_logs_failed_request_url_with_query_hidden(self):
+        source = f"{DMM_SAMPLES}-20.jpg"
+        failed_url = "https://example.com/redirected-sample.jpg?token=private-value"
+        with closing(app.connect_video_database()) as connection, \
+             patch.object(cover_images, "fetch_image", side_effect=[
+                 cover_images.ImageHTTPError(404, f"{DMM_SAMPLES}jp-20.jpg"),
+                 cover_images.ImageHTTPError(403, failed_url),
+             ]) as fetch:
+            counts = app.sync_video_screenshots(
+                connection, self.root, "SHKD-724", [source], {"debug_mode": True}, "Actress A",
+            )
+        self.assertEqual(counts, (0, 0, 1))
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [f"{DMM_SAMPLES}jp-20.jpg", source])
+        self.assertEqual(app.get_logs()[-1]["message"],
+                         "SHKD-724 截图 1 处理失败（HTTP 403）。 URL：https://example.com/redirected-sample.jpg?[已隐藏]")

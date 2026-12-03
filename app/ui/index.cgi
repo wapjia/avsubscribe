@@ -17,6 +17,8 @@ case "$REL_PATH" in
   ""|/|/index.html) FILE="index.html" ;;
   /style.css) FILE="style.css" ;;
   /app-icon.png) FILE="app-icon.png" ;;
+  /poster-labels/preview-poster.png) FILE="${REL_PATH#/}" ;;
+  /poster-labels/preview-badge-external.png|/poster-labels/preview-badge-embedded.png|/poster-labels/preview-badge-4k.png|/poster-labels/preview-badge-1080p.png|/poster-labels/preview-badge-year.png) FILE="${REL_PATH#/}" ;;
   /app.js) FILE="app.js" ;;
   /version.js) FILE="version.js" ;;
   /log-utils.mjs) FILE="log-utils.mjs" ;;

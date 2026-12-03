@@ -32,11 +32,12 @@ from functools import wraps
 from pathlib import Path
 
 if __package__:
-    from . import azure_translator, cover_images, http_debug
+    from . import azure_translator, cover_images, http_debug, mteam_promotions
 else:
     import azure_translator
     import cover_images
     import http_debug
+    import mteam_promotions
 
 try:
     import fcntl
@@ -50,6 +51,7 @@ WEB_ROOT = APP_ROOT / "www"
 DATA_ROOT = Path(os.environ.get("TRIM_PKGVAR", os.environ.get("AVSUB_DATA_DIR", "/var/apps/AVSubscribe/var")))
 SETTINGS_FILE = DATA_ROOT / "settings.json"
 SUBSCRIPTIONS_FILE = DATA_ROOT / "subscriptions.json"
+SUBSCRIPTION_ORDER_FILE = DATA_ROOT / "subscription-order.json"
 RECORDS_FILE = DATA_ROOT / "records.json"
 LOCAL_VIDEO_DATABASE = DATA_ROOT / "local-videos.sqlite3"
 LOG_DATABASE_FILE = DATA_ROOT / "activity-log.sqlite3"
@@ -71,9 +73,12 @@ MTEAM_API_HOST = "api.m-team.cc"
 MTEAM_DOWNLOAD_DOMAINS = ("halomt.com", "manfuz.co")
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 QB_SUBSCRIPTION_TAG = "AV订阅-馒头"
+QB_SUBSCRIPTION_CATEGORY = "AV订阅"
+QB_SUBSCRIPTION_CLASSIFICATION_FILE = "qb-subscription-classification.json"
 MTEAM_MIN_REQUEST_INTERVAL = 5.0
 MTEAM_DEFAULT_COOLDOWN = 900
 MTEAM_DETAIL_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+MTEAM_FREELEECH_TTL_SECONDS = 60
 MTEAM_OPTION_REFRESH_INTERVAL = 24 * 60 * 60
 MTEAM_ACTRESS_PROFILE_TTL = 30 * 24 * 60 * 60
 MTEAM_ACTRESS_PROFILE_MISS_TTL = 7 * 24 * 60 * 60
@@ -89,7 +94,7 @@ LOCAL_MTEAM_RANK_VERSION = 3
 MTEAM_RANK_VERSION = 2
 VIDEO_EXTENSIONS = {".3gp", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".rmvb", ".strm", ".ts", ".vob", ".webm", ".wmv"}
 SUBTITLE_EXTENSIONS = {".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"}
-DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "subtitle_collection_dir": "", "log_retention_days": 15, "debug_mode": False}
+DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "subtitle_collection_dir": "", "log_retention_days": 15, "debug_mode": False}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,10})[- _.\u2010-\u2015]+(\d{2,8})(?!\d)", re.IGNORECASE)
 FC2_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2)[- _.\u2010-\u2015]?(PPV)[- _.\u2010-\u2015]+(\d{3,8})(?!\d)", re.IGNORECASE)
 EPISODE_CODE_RE = re.compile(r"S\d{1,2}E\d{1,3}-\d{3,4}", re.IGNORECASE)
@@ -148,6 +153,10 @@ class AppError(Exception):
     pass
 
 
+class TaskQueueConflict(AppError):
+    pass
+
+
 class MTeamRateLimitError(AppError):
     def __init__(self, message, retry_after=MTEAM_DEFAULT_COOLDOWN, retry_after_provided=False):
         super().__init__(message)
@@ -196,6 +205,10 @@ class PerformerMismatchError(AppError):
 
 
 class NonChineseCandidateError(AppError):
+    pass
+
+
+class MTeamFreeleechDeferred(AppError):
     pass
 
 
@@ -442,6 +455,18 @@ def check_task_snapshot(downloader, cache):
     return cache["tasks"]
 
 
+def repair_tasks_by_hash(downloader, cache, hashes):
+    """Cache both hits and misses; the file-matching phase can reuse archive lookups."""
+    saved = cache.setdefault("repair_hash_tasks", {})
+    pending = sorted(set(hashes) - saved.keys())
+    for offset in range(0, len(pending), 100):
+        check_requested_stop()
+        batch = pending[offset:offset + 100]
+        found = {str(key).lower(): task for key, task in downloader.list_tasks(batch).items()}
+        saved.update((key, found.get(key)) for key in batch)
+    return {key: saved[key] for key in hashes if saved.get(key) is not None}
+
+
 def wait_for_mteam_request():
     check_requested_stop()
     with MTEAM_THREAD_LOCK, file_lock(MTEAM_REQUEST_LOCK_FILE):
@@ -583,6 +608,7 @@ def connect_video_database():
             poster_cover_mtime_ns INTEGER NOT NULL DEFAULT 0,
             poster_crop_version INTEGER NOT NULL DEFAULT 0,
             http_validator_json TEXT NOT NULL DEFAULT '',
+            preferred_source_url TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (directory, code)
         );
         CREATE TABLE IF NOT EXISTS local_video_screenshots (
@@ -632,6 +658,7 @@ def connect_video_database():
     """)
     ensure_video_columns(connection, "local_video_files", (
         ("mteam_id", "TEXT NOT NULL DEFAULT ''"),
+        ("torrent_hash", "TEXT NOT NULL DEFAULT ''"),
         ("rank_json", "TEXT NOT NULL DEFAULT '[0,0,0]'"),
         ("rank_source", "TEXT NOT NULL DEFAULT ''"),
         ("rank_title", "TEXT NOT NULL DEFAULT ''"),
@@ -648,6 +675,7 @@ def connect_video_database():
         ("poster_cover_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
         ("poster_crop_version", "INTEGER NOT NULL DEFAULT 0"),
         ("http_validator_json", "TEXT NOT NULL DEFAULT ''"),
+        ("preferred_source_url", "TEXT NOT NULL DEFAULT ''"),
     ))
     ensure_video_columns(connection, "dmm_screenshot_catalog", (
         ("base_info_json", "TEXT"), ("series", "TEXT NOT NULL DEFAULT ''"), ("text_data", "TEXT NOT NULL DEFAULT ''"),
@@ -675,6 +703,38 @@ def connect_video_database():
                         response = None
                     insert_cached_dmm_actresses(connection, response, base_info, checked_at)
                 connection.execute("PRAGMA user_version = 2")
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+        try:
+            records_by_subscription = read_json(RECORDS_FILE, {})
+        except AppError:
+            records_by_subscription = {}
+        if not isinstance(records_by_subscription, dict):
+            records_by_subscription = {}
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                for subscription_id, subscription_records in records_by_subscription.items():
+                    if not isinstance(subscription_records, dict):
+                        continue
+                    for code, record in subscription_records.items():
+                        files = record.get("local_files") if isinstance(record, dict) else None
+                        if not isinstance(files, dict):
+                            continue
+                        indexed = connection.execute(
+                            "SELECT path FROM local_video_files WHERE subscription_id=? AND code=?",
+                            (subscription_id, code),
+                        ).fetchall()
+                        indexed_by_path = {os.path.normcase(os.path.realpath(row[0])): row[0] for row in indexed}
+                        for path, metadata in files.items():
+                            info_hash = str((metadata or {}).get("torrent_hash", "")).strip().lower() if isinstance(metadata, dict) else ""
+                            indexed_path = indexed_by_path.get(os.path.normcase(os.path.realpath(path)))
+                            if indexed_path and re.fullmatch(r"[0-9a-f]{40,64}", info_hash):
+                                connection.execute(
+                                    """UPDATE local_video_files SET torrent_hash=?
+                                       WHERE subscription_id=? AND code=? AND path=? AND torrent_hash=''""",
+                                    (info_hash, subscription_id, code, indexed_path),
+                                )
+                connection.execute("PRAGMA user_version = 3")
     os.chmod(LOCAL_VIDEO_DATABASE, 0o600)
     return connection
 
@@ -706,26 +766,105 @@ def insert_dmm_actresses(connection, actress_list, discovered_at, *, update_seen
 def insert_cached_dmm_actresses(connection, response, base_info, checked_at):
     data = result_data(response) if isinstance(response, dict) else None
     names = data.get("actressList") if isinstance(data, dict) else None
-    if not insert_dmm_actresses(connection, names, checked_at, update_seen=False):
-        insert_dmm_actresses(connection, dmm_cast_names(base_info), checked_at, update_seen=False)
+    return (insert_dmm_actresses(connection, names, checked_at, update_seen=False)
+            or insert_dmm_actresses(connection, dmm_cast_names(base_info), checked_at, update_seen=False))
+
+
+ACTRESS_FIELDS = "source_name, chinese_name, canonical_name, first_seen, last_seen, profile_json, profile_checked_at"
+ACTRESS_GROUP = "COALESCE(NULLIF(canonical_name, ''), source_name)"
+
+
+def actress_list_item(row, now):
+    source_name, chinese_name, canonical_name, first_seen, last_seen, profile, checked_at = row
+    return {"source_name": source_name, "chinese_name": chinese_name, "canonical_name": canonical_name,
+            "first_seen": first_seen, "last_seen": last_seen,
+            "profile": json.loads(profile) if profile else None,
+            "profile_pending": actress_profile_due(profile, checked_at, now)}
 
 
 def list_actresses():
     now = time.time()
-    connection = connect_video_database()
-    try:
+    with closing(connect_video_database()) as connection:
         return [
-            {"source_name": source_name, "chinese_name": chinese_name, "canonical_name": canonical_name,
-             "first_seen": first_seen, "last_seen": last_seen,
-             "profile": json.loads(profile) if profile else None,
-             "profile_pending": actress_profile_due(profile, checked_at, now)}
-            for source_name, chinese_name, canonical_name, first_seen, last_seen, profile, checked_at in connection.execute(
-                """SELECT source_name, chinese_name, canonical_name, first_seen, last_seen, profile_json, profile_checked_at
-                   FROM actresses ORDER BY source_name COLLATE NOCASE"""
+            actress_list_item(row, now) for row in connection.execute(
+                f"SELECT {ACTRESS_FIELDS} FROM actresses ORDER BY source_name COLLATE NOCASE"
             )
         ]
-    finally:
-        connection.close()
+
+
+def actress_name_options():
+    with closing(connect_video_database()) as connection:
+        return [
+            {"source_name": source, "chinese_name": chinese, "canonical_name": canonical}
+            for source, chinese, canonical in connection.execute(
+                "SELECT source_name, chinese_name, canonical_name FROM actresses ORDER BY source_name COLLATE NOCASE"
+            )
+        ]
+
+
+def actress_search_text(value):
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def actress_page(keyword="", limit=50, after=None):
+    try:
+        limit = int(limit)
+        if not 1 <= limit <= 100:
+            raise ValueError()
+        cursor = json.loads(after) if after is not None else [None, None, None]
+        if after is not None and (
+            not isinstance(cursor, list) or len(cursor) != 3 or type(cursor[0]) is not int
+            or cursor[0] not in (0, 1) or not all(isinstance(value, str) and len(value) <= 500 for value in cursor[1:])
+        ):
+            raise ValueError()
+    except (TypeError, ValueError, RecursionError) as error:
+        raise AppError("女优列表分页参数无效。") from error
+    terms = actress_search_text(keyword).split()
+    if len(keyword) > 500 or len(terms) > 20:
+        raise AppError("女优搜索关键字过长。")
+
+    fields = ["group_name",
+              "COALESCE(MAX(CASE WHEN source_name = group_name THEN has_chinese END), 0) AS has_chinese"]
+    for index in range(len(terms)):
+        fields.append(
+            f"MAX(instr(name_key(source_name), ?) > 0 OR instr(name_key(chinese_name), ?) > 0 "
+            f"OR instr(name_key(group_name), ?) > 0) AS match_{index}"
+        )
+    matches = " AND ".join(f"match_{index}" for index in range(len(terms))) or "1"
+    filters = f"""WITH grouped AS (
+        SELECT {', '.join(fields)} FROM (
+            SELECT source_name, chinese_name, {ACTRESS_GROUP} AS group_name,
+                   length(trim(chinese_name)) > 0 AS has_chinese FROM actresses
+        ) GROUP BY group_name
+    ), matched AS (
+        SELECT group_name, has_chinese, name_key(group_name) AS sort_name FROM grouped WHERE {matches}
+    )"""
+    parameters = [term for term in terms for _ in range(3)]
+    with closing(connect_video_database()) as connection:
+        connection.create_function("name_key", 1, actress_search_text, deterministic=True)
+        connection.execute("BEGIN")
+        total = connection.execute("SELECT COUNT(DISTINCT " + ACTRESS_GROUP + ") FROM actresses").fetchone()[0]
+        count = connection.execute(filters + " SELECT COUNT(*) FROM matched", parameters).fetchone()[0] if terms else total
+        page = connection.execute(
+            filters + """ SELECT has_chinese, sort_name, group_name FROM matched
+                WHERE ? IS NULL OR (has_chinese, sort_name, group_name) > (?, ?, ?)
+                ORDER BY has_chinese, sort_name, group_name LIMIT ?""",
+            [*parameters, cursor[0], *cursor, limit + 1],
+        ).fetchall()
+        groups = {name: [] for _, _, name in page[:limit]}
+        if groups:
+            now = time.time()
+            placeholders = ",".join("?" for _ in groups)
+            rows = connection.execute(
+                f"SELECT {ACTRESS_GROUP}, {ACTRESS_FIELDS} FROM actresses "
+                f"WHERE {ACTRESS_GROUP} IN ({placeholders}) ORDER BY source_name COLLATE NOCASE, source_name",
+                tuple(groups),
+            )
+            for name, *row in rows:
+                groups[name].append(actress_list_item(row, now))
+        return {"items": [{"name": name, "members": rows} for name, rows in groups.items()],
+                "total": total, "matched": count,
+                "next_cursor": json.dumps(page[limit - 1], ensure_ascii=False) if len(page) > limit else None}
 
 
 def actress_profile_due(profile, checked_at, now):
@@ -1005,7 +1144,7 @@ def sync_video_database(subscription_id, indexed_rows, known_subscriptions):
                 "SELECT code, rank_json, rank_source, rank_title FROM local_videos WHERE subscription_id=?", (subscription_id,),
             )}
             saved_files = {(code, path): data for code, path, *data in connection.execute(
-                """SELECT code, path, name, size, mtime_ns, mteam_id, rank_json, rank_source, rank_title, subtitle, cover_url
+                """SELECT code, path, name, size, mtime_ns, mteam_id, torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url
                    FROM local_video_files WHERE subscription_id=?""", (subscription_id,),
             )}
             for row in indexed_rows:
@@ -1021,15 +1160,19 @@ def sync_video_database(subscription_id, indexed_rows, known_subscriptions):
                     )
                 for item in row["files"]:
                     path = item["path"]
+                    previous_file = saved_files.get((code, path), [])
+                    torrent_hash = str(item.get("torrent_hash") or (previous_file[4] if len(previous_file) > 4 else "") or "")
                     data = [item["name"], item["size"], item["mtime_ns"], item.get("mteam_id", ""),
+                            torrent_hash,
                             json.dumps(item.get("rank", [0, 0, 0])), item.get("rank_source", ""),
                             item.get("rank_title", ""), item.get("subtitle", ""), item.get("cover_url", "")]
                     if saved_files.pop((code, path), None) != data:
                         connection.execute(
                             """INSERT INTO local_video_files(subscription_id, code, path, name, size, mtime_ns, mteam_id,
-                               rank_json, rank_source, rank_title, subtitle, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                ON CONFLICT(subscription_id, code, path) DO UPDATE SET name=excluded.name, size=excluded.size,
-                               mtime_ns=excluded.mtime_ns, mteam_id=excluded.mteam_id, rank_json=excluded.rank_json,
+                               mtime_ns=excluded.mtime_ns, mteam_id=excluded.mteam_id, torrent_hash=excluded.torrent_hash,
+                               rank_json=excluded.rank_json,
                                rank_source=excluded.rank_source, rank_title=excluded.rank_title,
                                subtitle=excluded.subtitle, cover_url=excluded.cover_url""",
                             (subscription_id, code, path, *data),
@@ -1129,6 +1272,103 @@ def log_event(message, level="info", event="status", subscription=""):
 def log_debug(settings, message, subscription=""):
     if settings.get("debug_mode", False):
         log_event(message, level="debug", event="debug_decision", subscription=subscription)
+
+
+def normalize_mapped_path(value):
+    text = str(value or "").strip().replace("\\", "/")
+    return posixpath.normpath(text) if text else ""
+
+
+def migrate_qb_subscription_task_classification(downloader, records, subscriptions):
+    """Classify legacy subscription torrents once, without touching unrelated tasks."""
+    if getattr(downloader, "config", {}).get("type") != "qbittorrent":
+        return None
+    identity = hashlib.sha256(json.dumps(
+        [getattr(downloader, "base", ""), downloader.config.get("username", "")],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    state_path = DATA_ROOT / QB_SUBSCRIPTION_CLASSIFICATION_FILE
+    lock_path = state_path.with_suffix(".lock")
+    with file_lock(lock_path):
+        try:
+            state = read_json(state_path, {})
+        except AppError:
+            state = {}
+        completed = state.get("completed", {}) if isinstance(state, dict) else {}
+        if identity in completed:
+            return {"already_migrated": True, "categorized": 0, "tagged": 0}
+
+        downloader.ensure_subscription_category()
+        tasks = downloader.list_tasks()
+        referenced_hashes = set()
+        for subscription_records in (records or {}).values():
+            if not isinstance(subscription_records, dict):
+                continue
+            for item in subscription_records.values():
+                if not isinstance(item, dict):
+                    continue
+                for release in (item.get("current"), item.get("pending")):
+                    if isinstance(release, dict) and release.get("hash"):
+                        referenced_hashes.add(str(release["hash"]).strip().lower())
+
+        roots = {}
+        for subscription in subscriptions or ():
+            root = normalize_mapped_path(subscription.get("download_dir", ""))
+            if root:
+                roots.setdefault(root, []).append(subscription)
+
+        selected = set()
+        for raw_hash, task in (tasks or {}).items():
+            info_hash = str(raw_hash).strip().lower()
+            tags = {tag.strip() for tag in str(task.get("tags") or "").split(",") if tag.strip()}
+            if QB_SUBSCRIPTION_TAG in tags or info_hash in referenced_hashes:
+                selected.add(info_hash)
+                continue
+            # Older app-created downloads can predate both the tag and durable hash records.
+            # Infer ownership only when the save path maps to exactly one subscription.
+            code = normalize_code(task.get("name", ""))
+            save_path = normalize_mapped_path(task.get("save_path", ""))
+            if not code or not save_path:
+                continue
+            owner_ids = set()
+            for root, owners in roots.items():
+                if save_path in (root, normalize_mapped_path(posixpath.join(root, code))):
+                    owner_ids.update(str(owner.get("id", "")) for owner in owners if owner.get("id"))
+            if len(owner_ids) == 1:
+                selected.add(info_hash)
+
+        tags_to_add, categories_to_set = [], []
+        for info_hash in sorted(selected):
+            task = tasks.get(info_hash, {})
+            tags = {tag.strip() for tag in str(task.get("tags") or "").split(",") if tag.strip()}
+            if QB_SUBSCRIPTION_TAG not in tags:
+                tags_to_add.append(info_hash)
+            if str(task.get("category") or "") != QB_SUBSCRIPTION_CATEGORY:
+                categories_to_set.append(info_hash)
+        for offset in range(0, len(tags_to_add), 100):
+            check_requested_stop()
+            downloader.add_task_tags(tags_to_add[offset:offset + 100], [QB_SUBSCRIPTION_TAG])
+        for offset in range(0, len(categories_to_set), 100):
+            check_requested_stop()
+            downloader.set_task_category(categories_to_set[offset:offset + 100], QB_SUBSCRIPTION_CATEGORY)
+
+        state = state if isinstance(state, dict) else {}
+        completed = state.get("completed", {})
+        completed = completed if isinstance(completed, dict) else {}
+        completed[identity] = {
+            "completed_at": now_iso(),
+            "tasks": len(selected),
+            "tagged": len(tags_to_add),
+            "categorized": len(categories_to_set),
+        }
+        state["completed"] = completed
+        write_json(state_path, state)
+        return {
+            "already_migrated": False,
+            "tasks": len(selected),
+            "tagged": len(tags_to_add),
+            "categorized": len(categories_to_set),
+        }
 
 
 def log_http_json(service, endpoint, status, raw=None, *, elapsed=None, cache_source="", cached_data=None, request_payload=None,
@@ -1254,6 +1494,14 @@ def connect_log_database():
     connection.execute("CREATE INDEX IF NOT EXISTS activity_logs_subscription_id ON activity_logs(subscription, id)")
     connection.execute("CREATE INDEX IF NOT EXISTS activity_logs_time ON activity_logs(time)")
     connection.execute("CREATE TABLE IF NOT EXISTS activity_log_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS completed_queue_tasks (
+            id TEXT PRIMARY KEY,
+            completed_at TEXT NOT NULL,
+            entry_json TEXT NOT NULL
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS completed_queue_tasks_time ON completed_queue_tasks(completed_at)")
     connection.commit()
     try:
         imported = connection.execute("SELECT 1 FROM activity_log_meta WHERE key = 'legacy_json_imported'").fetchone()
@@ -1328,7 +1576,7 @@ LOG_CATEGORY_SQL = """CASE
     WHEN event GLOB 'retry_*' OR event = 'waiting_retry' OR event GLOB '*rate_limited*' THEN '等待'
     WHEN event GLOB 'scheduler_*' OR event = 'state_error' THEN '系统'
     WHEN event = 'release' THEN '资源'
-    WHEN event IN ('started', 'completed', 'failed', 'queued', 'subscription_started', 'subscription_completed', 'subscription_failed', 'request_interrupted') THEN '检查'
+    WHEN event IN ('started', 'completed', 'failed', 'queued', 'check_queue_cancelled', 'subscription_started', 'subscription_completed', 'subscription_failed', 'request_interrupted') THEN '检查'
     ELSE '状态'
 END"""
 
@@ -1371,7 +1619,7 @@ def get_logs(limit=500, after_id=None, before_id=None, keyword="", category="", 
             where.append("subscription = ?")
             parameters.append(subscription)
         if category:
-            where.append(f"({LOG_CATEGORY_SQL}) = ?")
+            where.append(f"(event = 'run_separator' OR ({LOG_CATEGORY_SQL}) = ?)")
             parameters.append(category)
         for term in terms:
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -1436,8 +1684,17 @@ def get_settings():
     downloader = {**DEFAULT_SETTINGS["downloader"], **settings.get("downloader", {})}
     # Older releases allowed Transmission; normalize persisted settings on upgrade.
     downloader["type"] = "qbittorrent"
+    positions = {"top_left", "top_right", "bottom_left", "bottom_right"}
+    legacy_position = settings.get("poster_watermark_position")
+    if legacy_position not in positions:
+        legacy_position = DEFAULT_SETTINGS["poster_watermark_position"]
+    for key in ("poster_language_watermark_position", "poster_resolution_watermark_position",
+                "poster_year_watermark_position"):
+        if settings.get(key) not in positions:
+            settings[key] = legacy_position
     settings.pop("cover_dir", None)
-    return {**DEFAULT_SETTINGS, "azure_key": "", "azure_region": "", **settings, "downloader": downloader}
+    return {**DEFAULT_SETTINGS, "azure_key": "", "azure_region": "",
+            **settings, "downloader": downloader}
 
 
 def normalize_path_mappings(value):
@@ -1479,6 +1736,25 @@ def map_path_prefix(path, mappings, source_key, target_key):
     return posixpath.join(selected[target_key], suffix) if suffix else selected[target_key]
 
 
+def normalize_uncensored_keywords(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 30:
+        raise AppError("无码破解识别关键字至少需要 1 条，最多可添加 30 条。")
+    keywords = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AppError("无码破解识别关键字格式无效。")
+        keyword = " ".join(item.split())
+        if not keyword:
+            continue
+        if len(keyword) > 200:
+            raise AppError("每条无码破解识别关键字不能超过 200 个字符。")
+        if keyword.casefold() not in {saved.casefold() for saved in keywords}:
+            keywords.append(keyword)
+    if not keywords:
+        raise AppError("无码破解识别关键字至少需要 1 条。")
+    return keywords
+
+
 def save_settings(payload):
     settings = get_settings()
     token = payload.get("mteam_token", settings.get("mteam_token", ""))
@@ -1513,6 +1789,9 @@ def save_settings(payload):
     request_interval = payload.get("mteam_request_interval_seconds", settings.get("mteam_request_interval_seconds", MTEAM_MIN_REQUEST_INTERVAL))
     if isinstance(request_interval, bool) or not isinstance(request_interval, int) or not 1 <= request_interval <= 60:
         raise AppError("M-Team 请求间隔须为 1 到 60 秒。")
+    uncensored_keywords = normalize_uncensored_keywords(
+        payload.get("uncensored_keywords", settings.get("uncensored_keywords", ["LTX"])),
+    )
     log_retention_days = payload.get("log_retention_days", settings.get("log_retention_days", 15))
     if isinstance(log_retention_days, bool) or not isinstance(log_retention_days, int) or not 1 <= log_retention_days <= 365:
         raise AppError("日志保存时间须为 1 到 365 天。")
@@ -1540,14 +1819,47 @@ def save_settings(payload):
         "poll_interval_minutes": interval,
         "mteam_request_interval_seconds": request_interval,
         "auto_scan": bool(payload.get("auto_scan", settings["auto_scan"])),
+        "freeleech_only": bool(payload.get("freeleech_only", settings.get("freeleech_only", False))),
+        "repair_use_api_cache": bool(payload.get("repair_use_api_cache", settings["repair_use_api_cache"])),
+        "uncensored_keywords": uncensored_keywords,
         "local_multi_disk_wash": bool(payload.get("local_multi_disk_wash", settings.get("local_multi_disk_wash", False))),
         "cleanup_orphan_sidecars": bool(payload.get("cleanup_orphan_sidecars", settings.get("cleanup_orphan_sidecars", False))),
         "poster_language_watermark": bool(payload.get("poster_language_watermark", settings.get("poster_language_watermark", True))),
         "poster_resolution_watermark": bool(payload.get("poster_resolution_watermark", settings.get("poster_resolution_watermark", True))),
+        "poster_year_watermark": bool(payload.get("poster_year_watermark", settings.get("poster_year_watermark", True))),
+        "poster_language_watermark_position": str(payload.get(
+            "poster_language_watermark_position",
+            payload.get("poster_watermark_position", settings.get("poster_language_watermark_position", "top_left")),
+        )),
+        "poster_resolution_watermark_position": str(payload.get(
+            "poster_resolution_watermark_position",
+            payload.get("poster_watermark_position", settings.get("poster_resolution_watermark_position", "top_left")),
+        )),
+        "poster_year_watermark_position": str(payload.get(
+            "poster_year_watermark_position",
+            payload.get("poster_watermark_position", settings.get("poster_year_watermark_position", "top_left")),
+        )),
+        "poster_watermark_position": str(payload.get(
+            "poster_watermark_position", settings.get("poster_watermark_position", "top_left"),
+        )),
         "subtitle_collection_dir": subtitle_collection_dir,
         "log_retention_days": log_retention_days,
         "debug_mode": bool(payload.get("debug_mode", settings.get("debug_mode", False))),
     }
+    if any(result[key] not in {"top_left", "top_right", "bottom_left", "bottom_right"} for key in (
+        "poster_language_watermark_position", "poster_resolution_watermark_position",
+        "poster_year_watermark_position",
+    )):
+        raise AppError("海报水印位置无效。")
+    poster_setting_keys = (
+        "poster_language_watermark", "poster_resolution_watermark", "poster_year_watermark",
+        "poster_language_watermark_position", "poster_resolution_watermark_position",
+        "poster_year_watermark_position",
+    )
+    if any(settings.get(key, DEFAULT_SETTINGS[key]) != result[key] for key in poster_setting_keys):
+        with closing(connect_video_database()) as connection:
+            with connection:
+                connection.execute("UPDATE local_video_covers SET poster_crop_version=0")
     write_json(SETTINGS_FILE, result)
     prune_activity_logs(force=True)
     return public_settings(result)
@@ -1564,10 +1876,18 @@ def public_settings(settings=None):
         "poll_interval_minutes": settings.get("poll_interval_minutes", 60),
         "mteam_request_interval_seconds": settings.get("mteam_request_interval_seconds", MTEAM_MIN_REQUEST_INTERVAL),
         "auto_scan": settings.get("auto_scan", True),
+        "freeleech_only": settings.get("freeleech_only", False),
+        "repair_use_api_cache": settings.get("repair_use_api_cache", DEFAULT_SETTINGS["repair_use_api_cache"]),
+        "uncensored_keywords": settings.get("uncensored_keywords", ["LTX"]),
         "local_multi_disk_wash": settings.get("local_multi_disk_wash", False),
         "cleanup_orphan_sidecars": settings.get("cleanup_orphan_sidecars", False),
         "poster_language_watermark": settings.get("poster_language_watermark", True),
         "poster_resolution_watermark": settings.get("poster_resolution_watermark", True),
+        "poster_year_watermark": settings.get("poster_year_watermark", True),
+        "poster_watermark_position": settings.get("poster_watermark_position", "top_left"),
+        "poster_language_watermark_position": settings.get("poster_language_watermark_position", "top_left"),
+        "poster_resolution_watermark_position": settings.get("poster_resolution_watermark_position", "top_left"),
+        "poster_year_watermark_position": settings.get("poster_year_watermark_position", "top_left"),
         "subtitle_collection_dir": settings.get("subtitle_collection_dir", ""),
         "log_retention_days": settings.get("log_retention_days", 15),
         "debug_mode": settings.get("debug_mode", False),
@@ -2495,17 +2815,54 @@ def mteam_option_map(endpoint, token, required_ids=()):
     return dict(options)
 
 
-@measure_stage("search")
-def mteam_search(keyword, token, refresh_existing_info=False, refresh_codes=None):
-    refresh_codes = set(refresh_codes or ())
-    result = mteam_json("/torrent/search", token, {
+def mteam_search_item_id(item):
+    return item.get("id", item.get("torrentId", item.get("torrent_id")))
+
+
+class MTeamSearchPromotions:
+    def __init__(self, keyword, items, *, uncensored_only=False):
+        self.keyword = keyword
+        self.uncensored_only = uncensored_only
+        self.received_at = time.time()
+        self.received_monotonic = time.monotonic()
+        context = check_context()
+        self.generation = context.generation if context is not None else 0
+        self.offers = {
+            str(identifier): {key: item.get(key) for key in ("status", "category", "team")}
+            for item in items
+            if isinstance(item, dict) and (identifier := mteam_search_item_id(item)) is not None
+        }
+
+    def needs_refresh(self, identifier):
+        context = check_context()
+        if context is not None and self.generation != context.generation:
+            return True
+        if time.monotonic() - self.received_monotonic > MTEAM_FREELEECH_TTL_SECONDS:
+            return True
+        now = time.time()
+        expiries = mteam_promotions.freeleech_expiries(self.offers.get(identifier, {}), now)
+        return bool(expiries and self.received_at < max(expiries) <= now)
+
+
+def mteam_search_page(keyword, token, *, uncensored_only=False):
+    payload = {
         "mode": "adult", "categories": [], "visible": 1, "pageNumber": 1, "pageSize": 100,
         "sortDirection": "DESC", "sortField": "CREATED_DATE", "keyword": keyword,
-    })
+    }
+    if uncensored_only:
+        payload["labelsNew"] = ["AI破解"]
+    result = mteam_json("/torrent/search", token, payload)
     data = result_data(result)
     items = data if isinstance(data, list) else next((data.get(key) for key in ("data", "records", "items", "results", "list") if isinstance(data, dict) and isinstance(data.get(key), list)), None)
     if items is None:
         raise AppError("M-Team 影片搜索结果结构无法识别。")
+    return items, MTeamSearchPromotions(keyword, items, uncensored_only=uncensored_only)
+
+
+@measure_stage("search")
+def mteam_search(keyword, token, refresh_existing_info=False, refresh_codes=None, *, uncensored_only=False):
+    refresh_codes = set(refresh_codes or ())
+    items, promotions = mteam_search_page(keyword, token, uncensored_only=uncensored_only)
     standard_ids = {str(item["standard"]) for item in items if isinstance(item, dict) and str(item.get("standard", "")).isdigit()}
     codec_ids = {str(item["videoCodec"]) for item in items if isinstance(item, dict) and str(item.get("videoCodec", "")).isdigit()}
     standard_map = mteam_option_map("/torrent/standardList", token, standard_ids) if standard_ids else {}
@@ -2516,7 +2873,7 @@ def mteam_search(keyword, token, refresh_existing_info=False, refresh_codes=None
             continue
         title = str(item.get("name", item.get("title", "")))
         code = normalize_code(title)
-        identifier = item.get("id", item.get("torrentId", item.get("torrent_id")))
+        identifier = mteam_search_item_id(item)
         if not code or identifier is None:
             continue
         metadata = {
@@ -2593,11 +2950,14 @@ def mteam_search(keyword, token, refresh_existing_info=False, refresh_codes=None
         output.append({
             "id": str(identifier), "code": code, "title": title,
             "subtitle": str(metadata.get("smallDescr") or metadata.get("subtitle") or ""),
+            "small_descr": str(metadata.get("smallDescr") or ""),
+            "labels_new": metadata.get("labelsNew", []),
             "resolution": str(metadata.get("resolution") or metadata.get("standardName") or metadata.get("standard") or ""),
             "video_codec": str(metadata.get("videoCodecName") or metadata.get("videoCodec") or metadata.get("video_codec") or metadata.get("codec") or ""),
             "rank": candidate_rank, "metadata_complete": bool(metadata_complete),
             "seeders": count_value(item.get("seeders", item.get("seed", item.get("seedersCount", 0)))),
             "created": str(item.get("createdDate", item.get("createdAt", ""))),
+            "_search_promotions": promotions,
         })
     return output
 
@@ -2616,6 +2976,8 @@ def candidate_metadata(candidate):
         "mediainfo_checked": bool(candidate.get("mediainfo_checked", bool(candidate.get("mediainfo")))),
         "cover_url": str(candidate.get("cover_url", "") or ""),
         "cover_checked": bool(candidate.get("cover_checked", bool(candidate.get("cover_url")))),
+        "cover_source_mteam_id": candidate.get("cover_source_mteam_id", ""),
+        "screenshot_source_mteam_id": candidate.get("screenshot_source_mteam_id", ""),
         "dmm_detail_checked": bool(candidate.get("dmm_detail_checked", False)),
         **({"screenshot_urls": candidate["screenshot_urls"]} if "screenshot_urls" in candidate else {}),
         **({"dmm_code": candidate["dmm_code"]} if "dmm_code" in candidate else {}),
@@ -2735,6 +3097,7 @@ def detail_image_metadata(detail):
     return {
         "cover_url": cover, "cover_checked": True, "screenshot_urls": detail_screenshot_urls(detail, cover),
         "dmm_code": dmm_code, "dmm_detail_checked": True,
+        "cover_source_mteam_id": "", "screenshot_source_mteam_id": "",
     }
 
 
@@ -3173,6 +3536,7 @@ class Downloader:
         self._session_file = DATA_ROOT / f"qb-session-{session_key}.json"
         self._session_lock = DATA_ROOT / f"qb-session-{session_key}.lock"
         self.progress_callback = None
+        self._subscription_category_ready = False
 
     def _progress(self, message, event):
         if self.progress_callback:
@@ -3296,16 +3660,74 @@ class Downloader:
             raise AppError("qBittorrent version response was empty.")
         return "qBittorrent 连接成功。"
 
+    def _qb_form_post(self, path, payload, *, accept_status=()):
+        body = urllib.parse.urlencode(payload).encode()
+        response, started = self._request(
+            path, body, headers=self._qb_headers(), method="POST",
+            content_type="application/x-www-form-urlencoded", accept_status=accept_status,
+        )
+        raw = read_response_body(response, 1024 * 1024)
+        log_http_json(
+            "qBittorrent", path, response.status, raw, elapsed=time.perf_counter() - started,
+            request_payload=payload,
+            secrets=(self.config.get("password"), *self.cookies.values()),
+        )
+        if response.status >= 400 and response.status not in accept_status:
+            raise AppError(f"下载器 API 请求失败 (HTTP {response.status})。")
+        return response.status, raw
+
+    def ensure_subscription_category(self):
+        if self.config.get("type") != "qbittorrent" or self._subscription_category_ready:
+            return
+        self._qb_login()
+        categories, _response = self._json("/api/v2/torrents/categories", headers=self._qb_headers())
+        if not isinstance(categories, dict):
+            raise AppError("qBittorrent 返回的分类列表格式无效。")
+        if QB_SUBSCRIPTION_CATEGORY not in categories:
+            status, _raw = self._qb_form_post(
+                "/api/v2/torrents/createCategory",
+                {"category": QB_SUBSCRIPTION_CATEGORY},
+                accept_status=(409,),
+            )
+            if status == 409:
+                categories, _response = self._json("/api/v2/torrents/categories", headers=self._qb_headers())
+                if not isinstance(categories, dict) or QB_SUBSCRIPTION_CATEGORY not in categories:
+                    raise AppError("qBittorrent 创建 AV订阅 分类时发生冲突，但分类仍不存在。")
+        self._subscription_category_ready = True
+
+    def add_task_tags(self, hashes, tags):
+        hashes = sorted({str(value).strip().lower() for value in hashes if str(value).strip()})
+        tags = sorted({str(value).strip() for value in tags if str(value).strip()})
+        if not hashes or not tags:
+            return
+        self._qb_login()
+        self._qb_form_post(
+            "/api/v2/torrents/addTags",
+            {"hashes": "|".join(hashes), "tags": ",".join(tags)},
+        )
+
+    def set_task_category(self, hashes, category=QB_SUBSCRIPTION_CATEGORY):
+        hashes = sorted({str(value).strip().lower() for value in hashes if str(value).strip()})
+        if not hashes:
+            return
+        self.ensure_subscription_category()
+        self._qb_form_post(
+            "/api/v2/torrents/setCategory",
+            {"hashes": "|".join(hashes), "category": category},
+        )
+
     def add(self, torrent_data, title, download_dir):
         info_hash = torrent_info_hash(torrent_data)
         local_download_dir = download_dir
         download_dir = self._to_downloader_path(download_dir)
         self._qb_login()
+        self.ensure_subscription_category()
         boundary = "----AVSubscribe" + uuid.uuid4().hex
         fields = [
             ("savepath", download_dir.encode()), ("paused", b"false"), ("autoTMM", b"false"),
             ("contentLayout", b"Original"), ("rename", title.encode("utf-8")),
             ("tags", QB_SUBSCRIPTION_TAG.encode("utf-8")),
+            ("category", QB_SUBSCRIPTION_CATEGORY.encode("utf-8")),
         ]
         body = bytearray()
         for name, value in fields:
@@ -3418,19 +3840,28 @@ class Downloader:
         )
         return location
 
-    def list_tasks(self, hashes=None):
+    def list_tasks(self, hashes=None, *, category=None, status_filter=None):
         self._qb_login()
         path = "/api/v2/torrents/info"
         hashes = sorted({str(value).strip().lower() for value in (hashes or ()) if str(value).strip()})
+        filters = {}
         if hashes:
-            path += "?" + urllib.parse.urlencode({"hashes": "|".join(hashes)})
+            filters["hashes"] = "|".join(hashes)
+        if category is not None:
+            filters["category"] = category
+        if status_filter is not None:
+            filters["filter"] = status_filter
+        if filters:
+            path += "?" + urllib.parse.urlencode(filters)
         self._progress(f"正在请求 qBittorrent 任务接口（{len(hashes)} 个指定哈希）。", "downloader_query_started")
         data, _ = self._json(path, headers=self._qb_headers())
         self._progress(f"qBittorrent 返回 {len(data)} 个任务。", "downloader_query_completed")
         validation_states = {"checkingDL", "checkingUP", "checkingResumeData", "moving", "allocating"}
         tasks = {str(item.get("hash", "")).lower(): {
             "name": item.get("name", ""), "progress": float(item.get("progress", 0)),
+            "download_speed": item.get("dlspeed", 0),
             "tags": item.get("tags") or "",
+            "category": item.get("category") or "",
             "complete": item.get("state") not in validation_states and (
                 float(item.get("progress", 0)) >= 0.999999
                 or item.get("state") in ("uploading", "stalledUP", "queuedUP", "pausedUP")
@@ -3470,9 +3901,13 @@ class Downloader:
         self._request("/api/v2/torrents/delete", urllib.parse.urlencode({"hashes": info_hash, "deleteFiles": str(bool(delete_data)).lower()}).encode(), headers=self._qb_headers(), method="POST", content_type="application/x-www-form-urlencoded")
 
 
+def strip_legacy_ltx_suffix(value):
+    return re.sub(r"(?:^|\s+)ltx\s*$", "", str(value or "").strip(), flags=re.IGNORECASE).strip()
+
+
 def validate_subscription(payload, current=None):
     performer = str(payload.get("performer", current.get("performer", "") if current else "")).strip()
-    keywords = str(payload.get("keywords", current.get("keywords", "") if current else "")).strip()
+    keywords = strip_legacy_ltx_suffix(payload.get("keywords", current.get("keywords", "") if current else ""))
     if "search_keywords" in payload:
         raw_search_keywords = payload.get("search_keywords")
         if not isinstance(raw_search_keywords, list) or len(raw_search_keywords) > 30:
@@ -3481,26 +3916,28 @@ def validate_subscription(payload, current=None):
         for value in raw_search_keywords:
             if not isinstance(value, str):
                 raise AppError("搜索关键字格式无效。")
-            value = value.strip()
+            value = strip_legacy_ltx_suffix(value)
             if len(value) > 200:
                 raise AppError("每组搜索关键字不能超过 200 个字符。")
             if value and value not in search_keywords:
                 search_keywords.append(value)
     elif "search_keyword" in payload:
-        value = str(payload.get("search_keyword") or "").strip()
+        value = strip_legacy_ltx_suffix(payload.get("search_keyword") or "")
         search_keywords = [value] if value else []
     elif current and current.get("search_keywords"):
-        search_keywords = [str(value).strip() for value in current["search_keywords"] if str(value).strip()]
+        search_keywords = [strip_legacy_ltx_suffix(value) for value in current["search_keywords"]]
+        search_keywords = [value for value in search_keywords if value]
     elif current and current.get("search_keyword"):
-        search_keywords = [str(current["search_keyword"]).strip()]
+        value = strip_legacy_ltx_suffix(current["search_keyword"])
+        search_keywords = [value] if value else []
     else:
-        search_keywords = [" ".join(value for value in (performer, keywords or "ltx") if value).strip()]
+        search_keywords = [" ".join(value for value in (performer, keywords) if value).strip()]
     download_dir = str(payload.get("download_dir", current.get("download_dir", "") if current else "")).strip()
     raw_blacklist = payload.get("blacklist", current.get("blacklist", []) if current else [])
     if not performer or len(performer) > 120:
         raise AppError("请填写女优名字（最多 120 个字符）。")
     if not search_keywords:
-        search_keywords = [f"{performer} ltx"]
+        search_keywords = [performer]
     if len(search_keywords) > 30 or any(len(keyword) > 200 for keyword in search_keywords):
         raise AppError("搜索关键字最多可添加 30 组，每组不超过 200 个字符。")
     if not isinstance(raw_blacklist, list) or len(raw_blacklist) > 200:
@@ -3519,6 +3956,8 @@ def validate_subscription(payload, current=None):
         raise AppError("下载目录不能是文件系统根目录。")
     return {"performer": performer, "keywords": keywords, "search_keywords": search_keywords, "search_keyword": search_keywords[0], "blacklist": blacklist, "download_dir": download_dir,
             "wash_enabled": bool(payload.get("wash_enabled", current.get("wash_enabled", True) if current else True)),
+            "skip_new_downloads": bool(payload.get("skip_new_downloads", (current or {}).get("skip_new_downloads", False))),
+            "uncensored_only": bool(payload.get("uncensored_only", (current or {}).get("uncensored_only", True))),
             "exclude_non_chinese": bool(payload.get("exclude_non_chinese", (current or {}).get("exclude_non_chinese", True)))}
 
 
@@ -3532,13 +3971,16 @@ def subscription_search_keywords(subscription):
     if isinstance(values, list):
         keywords = list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
         if keywords:
-            return keywords
-    search_keyword = str(subscription.get("search_keyword", "") or "").strip()
+            normalized = [strip_legacy_ltx_suffix(value) for value in keywords]
+            normalized = [value for value in normalized if value]
+            if normalized:
+                return normalized
+    search_keyword = strip_legacy_ltx_suffix(subscription.get("search_keyword", ""))
     if search_keyword:
         return [search_keyword]
     performer = str(subscription.get("performer", "") or "").strip()
-    legacy_keyword = str(subscription.get("keywords", "") or "").strip()
-    return [" ".join(value for value in (performer, legacy_keyword or "ltx") if value)]
+    legacy_keyword = strip_legacy_ltx_suffix(subscription.get("keywords", ""))
+    return [" ".join(value for value in (performer, legacy_keyword) if value)]
 
 
 def list_subscriptions():
@@ -3546,7 +3988,7 @@ def list_subscriptions():
 
 
 def subscriptions_with_video_counts():
-    subscriptions = list_subscriptions()
+    subscriptions = ordered_subscriptions()
     with closing(connect_video_database()) as connection:
         counts = dict(connection.execute(
             "SELECT subscription_id, COUNT(*) FROM local_video_files GROUP BY subscription_id"
@@ -3568,12 +4010,49 @@ def subscriptions_with_video_counts():
     return result
 
 
+def ordered_subscriptions():
+    subscriptions = list_subscriptions()
+    saved_order = read_json(SUBSCRIPTION_ORDER_FILE, [], allow_types=(list,))
+    positions = {identifier: index for index, identifier in enumerate(saved_order) if isinstance(identifier, str)}
+    return sorted(subscriptions, key=lambda item: (positions.get(item.get("id"), len(positions)),))
+
+
+def save_subscription_order(payload):
+    order = payload.get("order") if isinstance(payload, dict) else None
+    subscriptions = list_subscriptions()
+    current_ids = [item.get("id") for item in subscriptions]
+    if (not isinstance(order, list) or len(order) != len(current_ids)
+            or any(not isinstance(identifier, str) for identifier in order)
+            or len(set(order)) != len(order) or set(order) != set(current_ids)):
+        raise AppError("订阅排序数据无效，请刷新后重试。")
+    with file_lock():
+        # Recheck while holding the subscription lock so a concurrent create/delete
+        # cannot persist an incomplete ordering.
+        current_ids = [item.get("id") for item in list_subscriptions()]
+        if set(order) != set(current_ids) or len(order) != len(current_ids):
+            raise AppError("订阅列表已变化，请刷新后重试。")
+        write_json(SUBSCRIPTION_ORDER_FILE, order)
+    return subscriptions_with_video_counts()
+
+
 def save_subscriptions(subscriptions):
     write_json(SUBSCRIPTIONS_FILE, subscriptions)
 
 
+def ensure_subscription_download_dir(download_dir):
+    path = Path(download_dir)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise OSError("目标路径不是目录")
+    except OSError as error:
+        raise AppError(f"无法创建订阅下载目录 {download_dir}：{error}") from error
+    return path
+
+
 def create_subscription(payload):
     item = validate_subscription(payload)
+    ensure_subscription_download_dir(item["download_dir"])
     item.update({"id": uuid.uuid4().hex, "created_at": now_iso()})
     with file_lock():
         subscriptions = list_subscriptions()
@@ -3587,7 +4066,9 @@ def update_subscription(subscription_id, payload):
         subscriptions = list_subscriptions()
         for index, item in enumerate(subscriptions):
             if item["id"] == subscription_id:
-                subscriptions[index] = {**item, **validate_subscription(payload, item)}
+                updated = validate_subscription(payload, item)
+                ensure_subscription_download_dir(updated["download_dir"])
+                subscriptions[index] = {**item, **updated}
                 save_subscriptions(subscriptions)
                 return subscriptions[index]
     raise AppError("订阅不存在。")
@@ -3613,10 +4094,21 @@ def queue_scan(trigger="manual", subscription_id="", refresh_existing_info=False
     if subscription_id and subscription is None:
         raise AppError("订阅不存在。")
     with file_lock():
-        request = {"trigger": trigger, "subscription_id": subscription_id, "refresh_existing_info": bool(refresh_existing_info), "created_at": now_iso()}
         requests = read_scan_requests()
+        assigned_ids = assign_check_queue_ids(requests)
+        refresh_existing_info = bool(refresh_existing_info)
+        existing = next((item for item in requests if is_check_request(item)
+                         and item.get("trigger", "manual") == trigger
+                         and item.get("subscription_id", "") == subscription_id
+                         and bool(item.get("refresh_existing_info")) == refresh_existing_info), None)
+        if existing:
+            if assigned_ids:
+                write_json(REQUEST_FILE, requests)
+            return {"state": "queued", "queue_id": existing["queue_id"], "message": "相同的检查任务已在队列中。"}
         if len(requests) >= 100:
             raise AppError("检查队列已满，请稍后重试。")
+        request = {"queue_id": uuid.uuid4().hex, "trigger": trigger, "subscription_id": subscription_id,
+                   "refresh_existing_info": refresh_existing_info, "created_at": now_iso()}
         requests.append(request)
         write_json(REQUEST_FILE, requests)
         status = read_json(STATUS_FILE, {})
@@ -3624,7 +4116,7 @@ def queue_scan(trigger="manual", subscription_id="", refresh_existing_info=False
             status = {"state": "queued", "message": "等待后台检查。", "started_at": "", "completed_at": "", "results": []}
             write_json(STATUS_FILE, status)
         log_event("检查任务已加入队列。", event="queued", subscription=subscription.get("performer", "") if subscription else "")
-    return {"state": "queued", "message": "检查任务已加入队列。"}
+    return {"state": "queued", "queue_id": request["queue_id"], "message": "检查任务已加入队列。"}
 
 
 def queue_mteam_id_backfill(subscription_id):
@@ -3700,25 +4192,51 @@ def read_scan_requests():
     return value
 
 
+def is_check_request(request):
+    return request.get("action") not in ("mteam_id_backfill", "repair_data")
+
+
+def assign_check_queue_ids(requests):
+    changed = False
+    for request in requests:
+        if is_check_request(request) and not request.get("queue_id"):
+            request["queue_id"] = uuid.uuid4().hex
+            changed = True
+    return changed
+
+
 def has_queued_scans():
-    return any(item.get("action") not in ("mteam_id_backfill", "repair_data") for item in read_scan_requests())
+    return any(is_check_request(item) for item in read_scan_requests())
+
+
+def save_scan_requests(requests):
+    if requests:
+        write_json(REQUEST_FILE, requests)
+    else:
+        REQUEST_FILE.unlink(missing_ok=True)
 
 
 def pop_scan_request():
     with file_lock():
         requests = read_scan_requests()
         request = requests.pop(0) if requests else {}
-        if requests:
-            write_json(REQUEST_FILE, requests)
-        else:
-            REQUEST_FILE.unlink(missing_ok=True)
+        save_scan_requests(requests)
         return request
 
 
 def get_status():
     status = read_json(STATUS_FILE, {"state": "idle", "message": "尚未检查。", "results": [], "last_scan_at": ""})
     status["stop_requested"] = status.get("state") in ("running", "waiting_retry") and check_stop_requested(status.get("run_id", ""))
-    status["queued_count"] = sum(item.get("action") not in ("mteam_id_backfill", "repair_data") for item in read_scan_requests())
+    requests = read_scan_requests()
+    status["queued_count"] = sum(is_check_request(item) for item in requests)
+    repair_ids = {item.get("job_id") for item in requests if item.get("action") == "repair_data"}
+    repair_jobs = read_repair_jobs() if repair_ids else {}
+    status["task_queue_count"] = status["queued_count"] + sum(
+        repair_jobs.get(identifier, {}).get("state") == "queued" for identifier in repair_ids
+    )
+    if status.get("state") == "queued" and not status["queued_count"]:
+        # Only project the empty state. The worker owns the persisted check status.
+        status.update(state="idle", message="没有待执行的检查任务。")
     if status.get("state") == "waiting_retry" and status.get("retry_at"):
         status["retry_in"] = max(0, int(float(status["retry_at"]) - time.time() + 0.999))
     try:
@@ -3768,7 +4286,7 @@ def get_activity():
     if not config.get("url"):
         return []
     try:
-        tasks = Downloader(config).list_tasks()
+        tasks = Downloader(config).list_tasks(category=QB_SUBSCRIPTION_CATEGORY, status_filter="downloading")
     except AppError as error:
         return [{"subscription": "下载器", "code": "", "title": "", "state": "failed", "progress": 0, "message": f"无法读取下载器任务：{error}", "updated_at": ""}]
 
@@ -3806,9 +4324,7 @@ def get_activity():
         tags = (task.get("tags") or "").split(",")
         if QB_SUBSCRIPTION_TAG not in {tag.strip() for tag in tags}:
             continue
-        complete = bool(task.get("complete"))
-        failed = bool(task.get("failed"))
-        if complete and not failed:
+        if task.get("complete") or task.get("failed"):
             continue
         associated = associations.get(info_hash.lower(), {})
         code = associated.get("code") or normalize_code(task.get("name", ""))
@@ -3823,9 +4339,9 @@ def get_activity():
                 owners = owners + subscriptions_by_path.get(posixpath.dirname(directory), [])
             if len(owners) == 1:
                 associated = {"subscription_id": owners[0]["id"], "subscription": owners[0]["performer"]}
-        state = "failed" if failed else "upgrading" if associated.get("pending") else "downloading"
+        state = "upgrading" if associated.get("pending") else "downloading"
         task_state = str(task.get("state", "unknown"))
-        message = task.get("error", "") if failed else f"qBittorrent：{downloader_state_label(task_state)}"
+        message = f"qBittorrent：{downloader_state_label(task_state)}"
         output.append({
             "subscription_id": associated.get("subscription_id", ""),
             "subscription": associated.get("subscription", "未关联订阅"),
@@ -3834,6 +4350,7 @@ def get_activity():
             "title": task.get("name", ""),
             "state": state,
             "progress": round(float(task.get("progress", 0)) * 100, 1),
+            "download_speed": task.get("download_speed", 0),
             "message": message,
             "rank": associated.get("rank", [0, 0, 0]),
             "updated_at": "",
@@ -3882,7 +4399,9 @@ def index_subscription_videos(subscription_id, videos, records):
                 file_row = {
                     "path": str(path), "name": path.name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                     "hardlink_count": stat.st_nlink,
-                    "mteam_id": str(per_file.get("id", "")), "rank": file_rank,
+                    "mteam_id": str(per_file.get("id", "")),
+                    "torrent_hash": str(per_file.get("torrent_hash", "") or "").strip().lower(),
+                    "rank": file_rank,
                     "rank_source": rank_source, "rank_title": rank_title, "subtitle": subtitle,
                     "subtitle_raw": str(subtitle_value).strip() if per_file.get("id") else "",
                     "mediainfo": localize_mediainfo(per_file.get("mediainfo", "") or ""),
@@ -4149,13 +4668,16 @@ def get_subscription_cover_download(subscription_id, code, file_path):
         raise AppError("视频文件已变化，请刷新列表后重试。")
     files = (read_json(RECORDS_FILE, {}).get(subscription_id, {}).get(code, {}).get("local_files") or {})
     metadata = files.get(str(target)) or files.get(str(resolved)) or {}
-    if not re.fullmatch(r"[0-9]+", str(metadata.get("id", ""))):
+    identifier = str(metadata.get("id", ""))
+    if not re.fullmatch(r"[0-9]+", identifier):
         raise AppError("该视频没有已核对的 M-Team ID，无法下载封面。")
     cover_url = metadata.get("cover_url")
     if not metadata.get("cover_checked") or not isinstance(cover_url, str) or not cover_url:
         raise AppError("该视频暂时没有已缓存的 M-Team 封面。")
     try:
-        extension, data = cover_images.fetch(cover_url)
+        identifier = metadata.get("cover_source_mteam_id") or identifier
+        options = {"mteam_id": identifier} if cover_images.mteam_image_referer(cover_url, identifier) else {}
+        extension, data = cover_images.fetch(cover_url, **options)
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise AppError("目前无法读取封面原图。") from error
     return cover_images.IMAGE_TYPES[extension], data, f"{code}-cover{extension}"
@@ -4297,8 +4819,10 @@ def find_dmm_code_by_number(metadata, code, token, details):
         metadata["dmm_source_mteam_id"] = cached["source_id"]
         if not metadata.get("cover_url"):
             metadata["cover_url"] = cached["image_metadata"].get("cover_url", "")
+            metadata["cover_source_mteam_id"] = cached["source_id"]
         if not metadata.get("screenshot_urls"):
             metadata["screenshot_urls"] = cached["image_metadata"].get("screenshot_urls", [])
+            metadata["screenshot_source_mteam_id"] = cached["source_id"]
         log_debug(
             get_settings(),
             f"{code} 当前 M-Team ID {metadata.get('id', '')} 的详情没有 DMM 编号，已从同番号 M-Team ID {cached['source_id']} 找到 DMM 链接。",
@@ -4338,7 +4862,7 @@ def select_cover_source(sources, token, details, code):
             read_image_detail(metadata, performer, token, details, code)
             url = metadata.get("cover_url")
         if url:
-            return str(metadata["id"]), url
+            return str(metadata.get("cover_source_mteam_id") or metadata["id"]), url
     return None
 
 
@@ -4399,9 +4923,11 @@ def read_existing_artwork(path, metadata):
     return cover_images.ImageResponse((path.suffix, image), validator)
 
 
-def fetch_artwork(url, existing):
+def fetch_artwork(url, existing, *, mteam_id=""):
     validator = existing.validator if existing else None
-    result = cover_images.fetch_image(url, validator) if validator and validator.get("url") == url else cover_images.fetch_image(url)
+    options = {"mteam_id": mteam_id} if cover_images.mteam_image_referer(url, mteam_id) else {}
+    result = (cover_images.fetch_image(url, validator, **options)
+              if validator and validator.get("url") == url else cover_images.fetch_image(url, **options))
     return result if result.image is not None else cover_images.ImageResponse(existing.image, result.validator)
 
 
@@ -4411,28 +4937,29 @@ def artwork_validator_json(result):
     return json.dumps({**result.validator, "sha256": hashlib.sha256(result.image[1]).hexdigest()}, separators=(",", ":"))
 
 
-def install_local_cover(connection, directory, code, stem, source, previous, downloaded, existing):
+def install_local_cover(connection, directory, code, stem, source, previous, downloaded, existing, *, preferred_url):
     extension, image = downloaded.image
     path = directory / (stem + extension)
     old_path = local_fanart_path(directory, code, previous[2]) if previous else None
     validator = artwork_validator_json(downloaded)
     if old_path == path and existing and existing.image == downloaded.image and cover_file_stat(path):
-        if (*previous[:2], previous[3]) != (*source, validator):
+        if (*previous[:2], *previous[3:]) != (*source, validator, preferred_url):
             with connection:
                 connection.execute(
-                    """UPDATE local_video_covers SET source_id=?, source_url=?, http_validator_json=?
+                    """UPDATE local_video_covers SET source_id=?, source_url=?, http_validator_json=?, preferred_source_url=?
                        WHERE directory=? AND code=?""",
-                    (*source, validator, str(directory), code),
+                    (*source, validator, preferred_url, str(directory), code),
                 )
         return path, "", False
 
     def register(filename):
         connection.execute(
-            """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename, http_validator_json)
-               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(directory, code) DO UPDATE SET
+            """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename, http_validator_json, preferred_source_url)
+               VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(directory, code) DO UPDATE SET
                source_id=excluded.source_id, source_url=excluded.source_url, filename=excluded.filename,
-               poster_cover_mtime_ns=0, http_validator_json=excluded.http_validator_json""",
-            (str(directory), code, *source, filename, validator),
+               poster_cover_mtime_ns=0, http_validator_json=excluded.http_validator_json,
+               preferred_source_url=excluded.preferred_source_url""",
+            (str(directory), code, *source, filename, validator, preferred_url),
         )
 
     cleanup_error = replace_local_image(connection, path, image, old_path, register)
@@ -4459,7 +4986,17 @@ def format_artwork_timings(timings):
     )
 
 
-def local_poster_labels(files, directory, language_watermark=True, resolution_watermark=True):
+def dmm_release_year(response):
+    data = result_data(response) if isinstance(response, dict) else None
+    release_date = data.get("releaseDate") if isinstance(data, dict) else None
+    if not isinstance(release_date, str):
+        return ""
+    match = re.fullmatch(r"\s*((?:19|20)\d{2})(?:[-/]\d{1,2}[-/]\d{1,2})?\s*", release_date)
+    return match.group(1) if match else ""
+
+
+def local_poster_labels(files, directory, language_watermark=True, resolution_watermark=True,
+                        year_watermark=True, release_date=""):
     directory = Path(directory).resolve()
     labels = set()
     for item in files:
@@ -4480,15 +5017,31 @@ def local_poster_labels(files, directory, language_watermark=True, resolution_wa
             elif rank[1] == 1:
                 labels.add("外挂中文")
     order = ("内嵌中文", "外挂中文", "4K", "1080P")
-    return [label for label in order if label in labels]
+    result = [label for label in order if label in labels]
+    year = dmm_release_year({"data": {"releaseDate": release_date}}) if year_watermark else ""
+    if year:
+        result.append(year)
+    return result
 
 
-def poster_generation_version(language_watermark=True, resolution_watermark=True):
-    options = int(bool(language_watermark)) | (int(bool(resolution_watermark)) << 1)
-    return cover_images.POSTER_CROP_VERSION * 4 + options
+def poster_generation_version(language_watermark=True, resolution_watermark=True, position="top_left",
+                              year_watermark=True, release_date="", *, language_position=None,
+                              resolution_position=None, year_position=None):
+    positions = {"top_left": 0, "top_right": 1, "bottom_left": 2, "bottom_right": 3}
+    language_position = language_position or position
+    resolution_position = resolution_position or position
+    year_position = year_position or position
+    options = (int(bool(language_watermark)) | (int(bool(resolution_watermark)) << 1)
+               | (int(bool(year_watermark)) << 2)
+               | (positions.get(language_position, 0) << 3)
+               | (positions.get(resolution_position, 0) << 5)
+               | (positions.get(year_position, 0) << 7))
+    year = int(dmm_release_year({"data": {"releaseDate": release_date}}) or 0) if year_watermark else 0
+    return cover_images.POSTER_CROP_VERSION * 1_000_000 + options * 10_000 + year
 
 
-def sync_local_poster(connection, directory, code, stem, cover, *, labels=(), poster_version=None, timings=None):
+def sync_local_poster(connection, directory, code, stem, cover, *, labels=(), poster_version=None,
+                      watermark_position="top_left", timings=None):
     stamp = cover_file_stat(cover)
     if stamp is None:
         return None
@@ -4503,7 +5056,9 @@ def sync_local_poster(connection, directory, code, stem, cover, *, labels=(), po
             and crop_version == poster_version and cover_file_stat(path)):
         return path
     with artwork_step(timings, "海报裁切"):
-        poster = cover_images.crop_poster(cover_images.read_file(cover), cover.suffix, labels=labels)
+        poster = cover_images.crop_poster(
+            cover_images.read_file(cover), cover.suffix, labels=labels, position=watermark_position,
+        )
 
     def register(filename):
         connection.execute(
@@ -4572,7 +5127,7 @@ def download_cover_from_sources(sources, existing):
     failures = []
     for source in sources:
         try:
-            image = fetch_artwork(source[1], existing)
+            image = fetch_artwork(source[1], existing, mteam_id=source[0])
         except (OSError, ValueError, http.client.HTTPException) as error:
             host = urllib.parse.urlsplit(source[1]).hostname
             failures.append(f"{host}：{error}")
@@ -4581,8 +5136,38 @@ def download_cover_from_sources(sources, existing):
     raise ValueError("；".join(failures))
 
 
+def dmm_gallery_cover_urls(data):
+    """Recover DMM cover artwork from picData without picking a numbered screenshot."""
+    gallery = data.get("picData")
+    if not isinstance(gallery, str):
+        return []
+    pattern = re.compile(
+        r"/(?:mono/movie/adult|digital/video)/([a-z0-9_]+)/\1(p[ls])\.(?:jpe?g|png|webp)",
+        re.IGNORECASE,
+    )
+    for url in valid_detail_image_urls(gallery.split(",")):
+        parsed = urllib.parse.urlsplit(url)
+        path = parsed.path
+        if parsed.hostname == DMM_SCREENSHOT_CDN:
+            if not path.startswith("/pics_dig/"):
+                continue
+            path = path.removeprefix("/pics_dig")
+        elif parsed.hostname not in {"pics.dmm.co.jp", "pics.dmm.com"}:
+            continue
+        match = pattern.fullmatch(path)
+        if not match:
+            continue
+        if match[2].lower() == "pl":
+            return [url]
+        # The pl variant is the full cover; the listed ps image is a last resort.
+        start = len(parsed.path) - len(path) + match.start(2)
+        full = parsed._replace(path=parsed.path[:start] + "pl" + parsed.path[start + 2:]).geturl()
+        return [full, url]
+    return []
+
+
 def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=None, on_actresses=None,
-                        *, settings=None, code="", subscription=None, response_cache=None):
+                        *, allow_api_cache=False, settings=None, code="", subscription=None, response_cache=None):
     started = time.perf_counter()
     cached = connection.execute(
         "SELECT urls_json, checked_at, base_info_json, title, response_json FROM dmm_screenshot_catalog WHERE dmm_code = ?", (dmm_code,),
@@ -4592,7 +5177,7 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
     stale = (not cached or cached[2] is None or cached[3] is None or cached[4] is None
              or age >= DMM_INFO_CACHE_TTL_SECONDS
              or (not urls and age >= DMM_EMPTY_GALLERY_TTL_SECONDS))
-    if refresh or stale:
+    if stale or (refresh and not allow_api_cache):
         response = mteam_json("/dmm/dmmInfo", token, {"dmmCode": dmm_code}, multipart=True)
         data = result_data(response)
         if not isinstance(data, dict):
@@ -4602,8 +5187,6 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
         base_info = json.dumps(base_info if isinstance(base_info, dict) else {}, ensure_ascii=False, sort_keys=True)
         if not actress_count:
             actress_count = upsert_dmm_actresses(connection, dmm_cast_names(base_info))
-        if on_actresses is not None:
-            on_actresses(actress_count)
         if not isinstance(data.get("picData"), (str, type(None))):
             raise AppError("DMM 截图清单格式无效。")
         urls = valid_detail_image_urls((data.get("picData") or "").split(","))
@@ -4627,7 +5210,9 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
                       elapsed=time.perf_counter() - started, secrets=(token,), settings=settings,
                       request_payload={"dmmCode": dmm_code}, code=code, subscription=subscription)
         with connection:
-            insert_cached_dmm_actresses(connection, response, cached[2], cached[1])
+            actress_count = insert_cached_dmm_actresses(connection, response, cached[2], cached[1])
+    if on_actresses is not None:
+        on_actresses(actress_count)
     if translate:
         translate_dmm_catalog(connection, dmm_code, translate, refresh_actress_names=refresh)
     if response_cache is not None:
@@ -4635,13 +5220,13 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
     return urls
 
 
-def dmm_cast_names(raw_base_info):
+def dmm_cast_names(raw_base_info, key="出演者"):
     try:
         base_info = json.loads(raw_base_info)
     except (ValueError, TypeError):
         return []
-    names = base_info.get("出演者") if isinstance(base_info, dict) else None
-    return re.split(r"[,，、]", names) if isinstance(names, str) else []
+    names = base_info.get(key) if isinstance(base_info, dict) else None
+    return [name.strip() for name in re.split(r"[,，、]", names) if name.strip()] if isinstance(names, str) else []
 
 
 def select_screenshot_urls(sources, token, details, catalog_urls, code):
@@ -4664,11 +5249,11 @@ def select_screenshot_urls(sources, token, details, catalog_urls, code):
                     raise
             else:
                 if urls:
-                    return urls, dmm_code
+                    return urls, dmm_code, str(metadata.get("dmm_source_mteam_id") or metadata["id"])
                 gallery_code = gallery_code or dmm_code
         if isinstance(explicit, list) and explicit:
-            return explicit, gallery_code
-    return [], gallery_code
+            return explicit, gallery_code, str(metadata.get("screenshot_source_mteam_id") or metadata["id"])
+    return [], gallery_code, ""
 
 
 def dmm_large_screenshot_url(url):
@@ -4687,13 +5272,13 @@ def dmm_large_screenshot_url(url):
     return parsed._replace(path=path_prefix + match[1] + "jp" + match[3]).geturl()
 
 
-def fetch_screenshot_image(url, large_url, reusable, refresh=False, *, existing=None, timings=None):
+def fetch_screenshot_image(url, large_url, reusable, refresh=False, *, existing=None, timings=None, mteam_id=""):
     if not large_url:
         with artwork_step(timings, "截图请求"):
-            return fetch_artwork(url, existing), True
+            return fetch_artwork(url, existing, mteam_id=mteam_id), True
     try:
         with artwork_step(timings, "截图大图请求"):
-            return fetch_artwork(large_url, existing), True
+            return fetch_artwork(large_url, existing, mteam_id=mteam_id), True
     except (OSError, ValueError, http.client.HTTPException) as error:
         unavailable = isinstance(error, cover_images.ImageHTTPError) and error.status in (404, 410)
         if reusable and not unavailable:
@@ -4701,10 +5286,10 @@ def fetch_screenshot_image(url, large_url, reusable, refresh=False, *, existing=
         if reusable and not refresh:
             return None, True
         with artwork_step(timings, "回退请求小图"):
-            return fetch_artwork(url, existing), unavailable
+            return fetch_artwork(url, existing, mteam_id=mteam_id), unavailable
 
 
-def sync_video_screenshots(connection, directory, code, urls, settings, performer, refresh=False, *, prefix="", timings=None):
+def sync_video_screenshots(connection, directory, code, urls, settings, performer, refresh=False, *, prefix="", timings=None, mteam_id=""):
     known = {
         position: (url, filename, large_checked, validator) for position, url, filename, large_checked, validator in connection.execute(
             """SELECT position, source_url, filename, large_checked, http_validator_json
@@ -4757,7 +5342,7 @@ def sync_video_screenshots(connection, directory, code, urls, settings, performe
                 continue
             existing = read_existing_artwork(old_path, old_validator)
             downloaded, checked = fetch_screenshot_image(url, large_url, reusable and existing is not None, refresh,
-                                                          existing=existing, timings=timings)
+                                                          existing=existing, timings=timings, mteam_id=mteam_id)
             if downloaded is None:
                 with connection:
                     register(old_path.name, url, check_version, old_validator)
@@ -4787,7 +5372,12 @@ def sync_video_screenshots(connection, directory, code, urls, settings, performe
                       event="local_screenshot_conflict", subscription=performer)
         except (OSError, ValueError, sqlite3.Error, http.client.HTTPException) as error:
             failed += 1
-            log_debug(settings, f"{code} 截图 {position} 处理失败（{type(error).__name__}）。", performer)
+            if settings.get("debug_mode"):
+                reason = f"HTTP {error.status}" if isinstance(error, cover_images.ImageHTTPError) else type(error).__name__
+                source_url = getattr(error, "url", "") or url or old_url
+                safe_url = http_debug.sanitized_data(source_url, "", (settings.get("mteam_token"), settings.get("azure_key")))
+                source = f" URL：{safe_url}" if safe_url else ""
+                log_debug(settings, f"{code} 截图 {position} 处理失败（{reason}）。{source}", performer)
     return saved, reused, failed
 
 
@@ -4830,9 +5420,6 @@ def movie_nfo(metadata, catalog_row, code=""):
     nfo_text(root, "director", base.get("監督"))
     for genre in re.split(r"[,，、]", str(translated_base.get("类型") or base.get("ジャンル") or "")):
         nfo_text(root, "genre", genre)
-    for actor in re.split(r"[,，、]", str(base.get("出演者") or "")):
-        if actor.strip():
-            nfo_text(ET.SubElement(root, "actor"), "name", actor)
     try:
         released = datetime.date.fromisoformat(str(base.get("発売日", "")).replace("/", "-"))
     except ValueError:
@@ -4885,11 +5472,29 @@ def nfo_has_mteam_id(root):
     )
 
 
-def write_dmm_nfo(path, original, root, title, plot, artwork, *, rebuild):
+def write_dmm_nfo(path, original, root, title, plot, artwork, *, rebuild, actor_names=(), actor_translations=None):
     changed = rebuild
     namespace = root.tag.rpartition("}")[0] + "}" if root.tag.startswith("{") else ""
+    actors = root.findall(namespace + "actor")
+    existing_names = [name for actor in actors
+                      if (name := actor.find(namespace + "name")) is not None and (name.text or "").strip()]
+    if existing_names:
+        translations = actor_translations or {}
+        for name in existing_names:
+            value = translations.get(name.text.strip())
+            if value and name.text != value:
+                name.text = value
+                changed = True
+    else:
+        for value in dict.fromkeys(actor_names):
+            nfo_text(ET.SubElement(root, namespace + "actor"), namespace + "name", value)
+            changed = True
     images = artwork or {}
-    for name, value in (("title", title), ("plot", plot), ("fansrt", images.get("fansrt")), ("poster", images.get("poster"))):
+    fanart_image = images.get("fansrt")
+    for name, value in (
+        ("title", title), ("plot", plot), ("fansrt", fanart_image),
+        ("poster", images.get("poster")), ("backdrop", fanart_image), ("clearlogo", fanart_image),
+    ):
         if not value:
             continue
         value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
@@ -4914,14 +5519,16 @@ def write_dmm_nfo(path, original, root, title, plot, artwork, *, rebuild):
                 for filename in filenames:
                     ET.SubElement(gallery, screenshot_tag).text = filename
             changed = True
-    if not changed:
+    if not changed and "\n" in (root.text or ""):
         return False
 
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".nfo-", delete=False) as stream:
             temporary = Path(stream.name)
+            ET.indent(root, space="  ")
             ET.ElementTree(root).write(stream, encoding="utf-8", xml_declaration=True)
+            stream.write(b"\n")
         os.chmod(temporary, stat.S_IMODE(original.st_mode) if original else 0o644)
         current = nfo_signature(path)
         if (current is None) != (original is None) or (original is not None and
@@ -4936,7 +5543,8 @@ def write_dmm_nfo(path, original, root, title, plot, artwork, *, rebuild):
 
 
 @measure_stage("nfo")
-def sync_dmm_nfos(connection, row, records, subscription, settings, details, catalog_urls, allowed_sources, artwork):
+def sync_dmm_nfos(connection, row, records, subscription, settings, details, catalog_urls, allowed_sources, artwork,
+                  actress_translations):
     files = (records.get(row["code"], {}).get("local_files") or {})
     performer = subscription["performer"]
     token = settings.get("mteam_token", "")
@@ -4983,18 +5591,45 @@ def sync_dmm_nfos(connection, row, records, subscription, settings, details, cat
             ).fetchone() if dmm_code else None
             title, plot = (catalog_row[1], catalog_row[3]) if catalog_row else (None, None)
             title = numbered_title(row["code"], title)
+            actor_names = []
+            actor_translations = actress_translations
+            if catalog_row:
+                original_names = dmm_cast_names(catalog_row[6])
+                translated_names = dmm_cast_names(catalog_row[7], "演员")
+                if len(original_names) != len(translated_names):
+                    translated_names = original_names
+                actor_names = [
+                    actress_translations.get(original, translated)
+                    for original, translated in zip(original_names, translated_names)
+                ]
+                # Match existing actors by name, since another scraper can order them differently.
+                actor_translations = {**dict(zip(original_names, actor_names)), **actress_translations}
+                for translated, localized in zip(translated_names, actor_names):
+                    if translated != localized and translated_names.count(translated) == 1:
+                        actor_translations.setdefault(translated, localized)
             if rebuild:
                 if replacing and catalog_error is not None and catalog_row is None:
                     raise catalog_error
                 root = movie_nfo(metadata, catalog_row, row["code"])
                 if root is None:
                     continue
-            updated += write_dmm_nfo(nfo, original, root, title, plot, artwork.get(video.parent), rebuild=rebuild)
+            written = write_dmm_nfo(
+                nfo, original, root, title, plot, artwork.get(video.parent), rebuild=rebuild,
+                actor_names=actor_names, actor_translations=actor_translations,
+            )
+            updated += written
+            if written and allowed_sources is not None:
+                log_event(f"已更新 NFO：{nfo.name}（M-Team ID {file['mteam_id']}）。",
+                          event="local_nfo_sync", subscription=performer)
         except (MTeamRateLimitError, MTeamRequestInterrupted):
             raise
         except (AppError, OSError, ValueError, ET.ParseError, sqlite3.Error) as error:
             failed += 1
-            log_debug(settings, f"{Path(path).name} NFO 同步失败：{error}", performer)
+            message = f"{Path(path).name} NFO 同步失败：{error}"
+            if allowed_sources is not None:
+                log_event(message, level="warning", event="local_nfo_sync", subscription=performer)
+            else:
+                log_debug(settings, message, performer)
     return updated, failed
 
 
@@ -5015,7 +5650,6 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
             return None
         try:
             if settings.get("debug_mode"):
-                actress_translations = get_actress_translations(connection)
                 return azure_translator.translate_metadata(
                     fields, settings["azure_key"], settings.get("azure_region", ""),
                     on_response=lambda status, raw, elapsed, payload: log_http_json(
@@ -5025,7 +5659,6 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                     ),
                     **({"actress_translations": actress_translations} if actress_translations else {}),
                 )
-            actress_translations = get_actress_translations(connection)
             return azure_translator.translate_metadata(
                 fields, settings["azure_key"], settings.get("azure_region", ""),
                 **({"actress_translations": actress_translations} if actress_translations else {}),
@@ -5042,6 +5675,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
         performers = {item["id"]: item["performer"] for item in list_subscriptions()}
         connection = connect_video_database()
         try:
+            actress_translations = get_actress_translations(connection)
             sources = cover_sources(connection, subscription["id"], all_records, allowed_sources)
             details = {}
             token = settings.get("mteam_token", "")
@@ -5068,6 +5702,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                         catalog[dmm_code] = dmm_screenshot_urls(
                             connection, dmm_code, token, refresh=refresh, translate=translate_fields,
                             on_actresses=report_actresses if refresh else None,
+                            allow_api_cache=settings.get("repair_use_api_cache", DEFAULT_SETTINGS["repair_use_api_cache"]),
                             settings=settings, code=code, subscription=performer, response_cache=catalog_responses,
                         )
                         catalog_logged.add((dmm_code, code))
@@ -5117,18 +5752,11 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                     covers_reused_before, screenshots_reused_before = reused, screenshot_reused
                     screenshots_failed_before = screenshot_failed
                 image_sources = list(local_image_metadata(sources.get(code, []), performers))
-                source, urls, dmm_code = None, [], ""
-                try:
-                    with artwork_step(timings, "封面资料"):
-                        source = select_cover_source(image_sources, token, details, code)
-                except (MTeamRateLimitError, MTeamRequestInterrupted):
-                    raise
-                except (AppError, OSError, ValueError) as error:
-                    failed += 1
-                    log_debug(settings, f"{code} 封面资料读取失败：{error}", performer)
+                urls, dmm_code, screenshot_mteam_id = [], "", ""
+                release_date = ""
                 try:
                     with artwork_step(timings, "截图资料与翻译"):
-                        urls, dmm_code = select_screenshot_urls(image_sources, token, details, catalog_urls, code)
+                        urls, dmm_code, screenshot_mteam_id = select_screenshot_urls(image_sources, token, details, catalog_urls, code)
                 except (MTeamRateLimitError, MTeamRequestInterrupted):
                     raise
                 except (AppError, OSError, ValueError, sqlite3.Error) as error:
@@ -5155,7 +5783,8 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                             log_event(f"{code} 女优资料读取失败：{error}", level="warning",
                                       event="dmm_actress_sync", subscription=performer)
 
-                cover_sources_for_number = [source] if source else []
+                cover_sources_for_number = []
+                gallery_cover_fallbacks = []
                 dmm_source = next((
                     metadata for metadata, _ in image_sources
                     if metadata.get("dmm_code") and (not dmm_code or metadata["dmm_code"] == dmm_code)
@@ -5171,9 +5800,25 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                     response = catalog_responses[identifier]
                     dmm_info = result_data(response) if response is not None else None
                     if isinstance(dmm_info, dict):
+                        release_date = str(dmm_info.get("releaseDate") or "")
                         for url in valid_detail_image_urls([dmm_info.get("pic1")]):
-                            if not source or url != source[1]:
-                                cover_sources_for_number.append((str(dmm_source["id"]), url))
+                            cover_sources_for_number.append((str(dmm_source["id"]), url))
+                        gallery_cover_fallbacks = [(str(dmm_source["id"]), url) for url in dmm_gallery_cover_urls(dmm_info)]
+                try:
+                    with artwork_step(timings, "封面资料"):
+                        source = select_cover_source(image_sources, token, details, code)
+                        if source and all(source[1] != url for _identifier, url in cover_sources_for_number):
+                            cover_sources_for_number.append(source)
+                except (MTeamRateLimitError, MTeamRequestInterrupted):
+                    raise
+                except (AppError, OSError, ValueError) as error:
+                    if not cover_sources_for_number and not gallery_cover_fallbacks:
+                        failed += 1
+                    log_debug(settings, f"{code} M-Team 封面资料读取失败：{error}", performer)
+                for fallback in gallery_cover_fallbacks:
+                    if all(fallback[1] != url for _identifier, url in cover_sources_for_number):
+                        cover_sources_for_number.append(fallback)
+                preferred_url = cover_sources_for_number[0][1] if cover_sources_for_number else ""
                 artwork = {}
                 downloaded_cover = completed_cover_source = cover_download_error = None
                 for directory in sorted(media_dirs):
@@ -5182,7 +5827,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                     artwork[directory] = images
                     prefix = f"{code}-"
                     previous = connection.execute(
-                        """SELECT source_id, source_url, filename, http_validator_json
+                        """SELECT source_id, source_url, filename, http_validator_json, preferred_source_url
                            FROM local_video_covers WHERE directory=? AND code=?""",
                         (str(directory), code),
                     ).fetchone()
@@ -5198,7 +5843,10 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                             }
                         prefix = "" if directory_numbers[directory] == {code} else f"{code}-"
                         cover_stem = prefix + "fansrt"
-                        if cover_sources_for_number and (not cover or refresh or previous[:2] not in cover_sources_for_number):
+                        if preferred_url and (
+                            not cover or refresh or previous[:2] not in cover_sources_for_number
+                            or preferred_url not in (previous[1], previous[4])
+                        ):
                             existing = read_existing_artwork(cover, previous[3]) if cover else None
                             if cover_download_error is not None:
                                 raise cover_download_error
@@ -5206,12 +5854,16 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                                 with artwork_step(timings, "封面请求"):
                                     try:
                                         completed_cover_source, downloaded_cover = download_cover_from_sources(cover_sources_for_number, existing)
+                                        if completed_cover_source in gallery_cover_fallbacks and completed_cover_source[1] != preferred_url:
+                                            log_event(f"{code} 首选封面无法下载，已改用 DMM 图集中的封面。",
+                                                      event="local_cover_fallback", subscription=performer)
                                     except ValueError as error:
                                         cover_download_error = error
                                         raise
                             with artwork_step(timings, "封面核对与保存"):
                                 cover, cleanup_error, saved = install_local_cover(
                                     connection, directory, code, cover_stem, completed_cover_source, previous, downloaded_cover, existing,
+                                    preferred_url=preferred_url,
                                 )
                             downloaded += int(saved)
                             reused += int(not saved)
@@ -5225,33 +5877,50 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                                         raise ValueError("原封面无法读取。")
                                     cover, _cleanup_error, _saved = install_local_cover(
                                         connection, directory, code, cover_stem, previous[:2], previous, existing, None,
+                                        preferred_url=previous[4],
                                     )
                             reused += 1
                         else:
                             unavailable += 1
-                        if cover:
-                            images["fansrt"] = cover.name
+                    except (OSError, ValueError, sqlite3.Error, http.client.HTTPException) as error:
+                        failed += 1
+                        log_event(f"{code} 同目录封面处理失败：{error}", level="warning",
+                                  event="local_cover_write_failed", subscription=performer)
+                    if cover:
+                        images["fansrt"] = cover.name
+                        try:
                             poster = sync_local_poster(
                                 connection, directory, code, prefix + "poster", cover,
                                 labels=local_poster_labels(
                                     row["files"], directory,
                                     settings.get("poster_language_watermark", True),
                                     settings.get("poster_resolution_watermark", True),
+                                    settings.get("poster_year_watermark", True),
+                                    release_date,
                                 ),
                                 poster_version=poster_generation_version(
                                     settings.get("poster_language_watermark", True),
                                     settings.get("poster_resolution_watermark", True),
+                                    "top_left",
+                                    settings.get("poster_year_watermark", True),
+                                    release_date,
+                                    language_position=settings.get("poster_language_watermark_position", "top_left"),
+                                    resolution_position=settings.get("poster_resolution_watermark_position", "top_left"),
+                                    year_position=settings.get("poster_year_watermark_position", "top_left"),
                                 ),
+                                watermark_position={
+                                    "language": settings.get("poster_language_watermark_position", "top_left"),
+                                    "resolution": settings.get("poster_resolution_watermark_position", "top_left"),
+                                    "year": settings.get("poster_year_watermark_position", "top_left"),
+                                },
                                 timings=timings,
                             )
                             if poster:
                                 images["poster"] = poster.name
-                    except (OSError, ValueError, sqlite3.Error, http.client.HTTPException) as error:
-                        failed += 1
-                        log_event(f"{code} 同目录封面或海报处理失败：{error}", level="warning",
-                                  event="local_cover_write_failed", subscription=performer)
-                        if cover:
-                            images["fansrt"] = cover.name
+                        except (OSError, ValueError, sqlite3.Error) as error:
+                            failed += 1
+                            log_event(f"{code} 同目录海报处理失败：{error}", level="warning",
+                                      event="local_cover_write_failed", subscription=performer)
                     try:
                         if dmm_code:
                             with connection:
@@ -5264,7 +5933,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                         with artwork_step(timings, "截图核对与保存"):
                             saved, cached, errors = sync_video_screenshots(
                                 connection, directory, code, urls, settings, performer, refresh,
-                                prefix=prefix, timings=screenshot_timings,
+                                prefix=prefix, timings=screenshot_timings, mteam_id=screenshot_mteam_id,
                             )
                         screenshot_saved += saved
                         screenshot_reused += cached
@@ -5275,7 +5944,8 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                         log_debug(settings, f"{code} 截图处理失败：{error}", performer)
                 with artwork_step(timings, "NFO 核对与写入"):
                     saved_nfos, errors = sync_dmm_nfos(
-                        connection, row, all_records.get(subscription["id"], {}), subscription, settings, details, catalog_urls, allowed_sources, artwork,
+                        connection, row, all_records.get(subscription["id"], {}), subscription, settings, details,
+                        catalog_urls, allowed_sources, artwork, actress_translations,
                     )
                 nfo_updated += saved_nfos
                 nfo_failed += errors
@@ -5332,6 +6002,57 @@ def get_subscription_videos(subscription_id):
     return {"directory": directory, "video_count": video_count, "videos": rows}
 
 
+def bind_subscription_video_mteam_id(subscription_id, code, file_path, mteam_id):
+    subscription = next((item for item in list_subscriptions() if item.get("id") == subscription_id), None)
+    if subscription is None:
+        raise AppError("订阅不存在。")
+    code = normalize_code(code)
+    if not code:
+        raise AppError("番号格式无效。")
+    identifier = str(mteam_id or "").strip()
+    if not re.fullmatch(r"\d{5,}", identifier):
+        raise AppError("M-Team ID 必须是至少 5 位数字。")
+    if not isinstance(file_path, str) or not file_path or "\x00" in file_path:
+        raise AppError("视频路径格式无效。")
+
+    root = Path(subscription["download_dir"]).resolve()
+    target = Path(file_path)
+    if not target.is_absolute() or target.is_symlink():
+        raise AppError("视频路径格式无效。")
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise AppError("视频路径不在当前订阅目录内。") from error
+    if resolved.suffix.casefold() not in VIDEO_EXTENSIONS or not resolved.is_file():
+        raise AppError("视频文件不存在或格式不受支持。")
+
+    videos = scan_local_releases(subscription["download_dir"])
+    item = next((entry for entry in videos.get(code, ())
+                 if Path(entry.get("path", "")).resolve() == resolved), None)
+    if item is None:
+        raise AppError("当前订阅中没有找到该视频文件或番号不匹配。")
+
+    all_records = read_json(RECORDS_FILE, {})
+    records = all_records.setdefault(subscription_id, {})
+    record = records.setdefault(code, {"code": code})
+    local_files = record.setdefault("local_files", {})
+    record_path = next((key for key in local_files if Path(key).resolve() == resolved), str(resolved))
+    previous = dict(local_files.get(record_path) or {})
+    if str(previous.get("id") or "").isdigit():
+        raise AppError("该视频已绑定 M-Team ID，请刷新列表后再操作。")
+    previous["id"] = identifier
+    previous["id_source"] = "manual"
+    local_files[record_path] = previous
+    write_json(RECORDS_FILE, all_records)
+    index_subscription_videos(subscription_id, videos, records)
+    log_event(
+        f"{code}：手动绑定视频 {resolved.name} 到 M-Team ID {identifier}。",
+        event="mteam_id_manually_bound", subscription=subscription["performer"],
+    )
+    return {"code": code, "path": str(resolved), "mteam_id": identifier, "message": f"已绑定 M-Team ID {identifier}。"}
+
+
 def mteam_id_from_torrent_comment(comment):
     text = str(comment or "").strip()
     if re.fullmatch(r"\d{5,}", text):
@@ -5352,6 +6073,56 @@ def has_mteam_tracker(trackers):
         if "m-team" in value or "manfuz" in value:
             return True
     return False
+
+
+def repair_video_bindings(subscription_id, records, targets):
+    """Read indexed per-file bindings once; older records may only have the JSON copy."""
+    with closing(connect_video_database()) as database:
+        indexed = {
+            (code, str(Path(path).resolve())): (identifier, info_hash)
+            for code, path, identifier, info_hash in database.execute(
+                "SELECT code, path, mteam_id, torrent_hash FROM local_video_files WHERE subscription_id=?",
+                (subscription_id,),
+            )
+        }
+    files_by_code = {}
+    bindings = {}
+    for path, target in targets.items():
+        code = target["code"]
+        if code not in files_by_code:
+            files = records.get(code, {}).get("local_files") or {}
+            files_by_code[code] = {str(Path(key).resolve()): (key, value) for key, value in files.items()}
+        record_path, saved = files_by_code[code].get(path, (path, {}))
+        identifier, info_hash = indexed.get((code, path), ("", ""))
+        bindings[path] = (record_path, saved, str(saved.get("id") or identifier or ""),
+                          str(info_hash or saved.get("torrent_hash") or "").strip().lower())
+    return bindings
+
+
+def match_repair_hash_ids(targets, downloader, task_cache, settings, performer):
+    hashes = {path: value[3] for path, value in targets.items()}
+    tasks = repair_tasks_by_hash(downloader, task_cache, set(hashes.values()))
+    metadata_cache = task_cache.setdefault("id_torrent_metadata", {})
+    identifiers = {}
+    for info_hash in tasks:
+        check_requested_stop()
+        try:
+            if info_hash not in metadata_cache:
+                metadata_cache[info_hash] = downloader.task_mteam_metadata(info_hash)
+            properties, trackers = metadata_cache[info_hash]
+            if has_mteam_tracker(trackers):
+                identifier = mteam_id_from_torrent_comment(properties.get("comment", "") if isinstance(properties, dict) else "")
+                if identifier:
+                    identifiers[info_hash] = identifier
+        except (AppError, OSError, AttributeError, TypeError, ValueError) as error:
+            log_event(f"读取 qBittorrent 种子 {info_hash} 的注释失败：{error}", level="warning",
+                      event="repair_downloader_failed", subscription=performer)
+    matches = {path: identifiers[info_hash] for path, info_hash in hashes.items() if info_hash in identifiers}
+    for path, info_hash in hashes.items():
+        if path not in matches:
+            reason = "任务不存在" if info_hash not in tasks else "未确认 M-Team Tracker 或有效种子注释"
+            log_debug(settings, f"{Path(path).name}：按哈希 {info_hash} 查询，{reason}；不改用路径匹配。", performer)
+    return matches
 
 
 @measure_stage("match")
@@ -5435,6 +6206,7 @@ def bind_missing_local_mteam_ids(subscription, videos, records, downloader, task
             path = Path(item["path"])
             path_key = str(path.resolve())
             item.pop("_id_binding_error", None)
+            item.pop("_id_binding_missing", None)
             metadata = existing_files.get(os.path.normcase(os.path.realpath(path)))
             if metadata:
                 item["mteam_id"] = str(metadata["id"])
@@ -5468,7 +6240,14 @@ def bind_missing_local_mteam_ids(subscription, videos, records, downloader, task
     for path_key, target in targets.items():
         identifier = matches.get(path_key)
         if not identifier or path_key in ambiguous:
-            target["item"]["_id_binding_error"] = "qBittorrent 文件匹配存在 ID 冲突" if path_key in ambiguous else "未从 qBittorrent 找到可绑定的 M-Team 种子注释"
+            item = target["item"]
+            if path_key in ambiguous:
+                item["_id_binding_error"] = "qBittorrent 文件匹配存在 ID 冲突"
+            elif errors:
+                item["_id_binding_error"] = "qBittorrent 查询有失败，无法确认此文件是否可绑定 M-Team ID"
+            else:
+                item["_id_binding_error"] = "未从 qBittorrent 找到可绑定的 M-Team 种子注释"
+                item["_id_binding_missing"] = True
             continue
         record = records.setdefault(target["code"], {"code": target["code"]})
         local_files = record.setdefault("local_files", {})
@@ -5678,7 +6457,7 @@ def save_repair_job(job):
     with file_lock(DATA_ROOT / "repair-jobs.lock"):
         jobs = read_repair_jobs()
         jobs[job["job_id"]] = job
-        finished = [key for key, value in jobs.items() if value.get("state") in ("completed", "failed")]
+        finished = [key for key, value in jobs.items() if value.get("state") in ("completed", "failed", "cancelled")]
         for key in finished[:-30]:
             jobs.pop(key, None)
         write_json(DATA_ROOT / "repair-jobs.json", jobs)
@@ -5686,7 +6465,7 @@ def save_repair_job(job):
 
 def public_repair_job(job):
     result = {key: value for key, value in job.items()
-              if key not in ("targets", "detail_cache", "detail_errors", "image_results", "archive_plans", "image_current_code")}
+              if key not in ("targets", "detail_cache", "detail_errors", "image_results", "archive_plans", "image_current_code", "log_round_started")}
     if job.get("state") in ("queued", "running"):
         result["image_progress"] = {
             "current_code": job.get("image_current_code", "") if job.get("phase") == "images" else "",
@@ -5704,7 +6483,7 @@ def list_repair_jobs(subscription_id=None):
     jobs = read_repair_jobs().values()
     if subscription_id:
         jobs = (job for job in jobs if job.get("subscription_id") == subscription_id)
-    return [public_repair_job(job) for job in jobs if job.get("state") in ("queued", "running", "completed", "failed")]
+    return [public_repair_job(job) for job in jobs if job.get("state") in ("queued", "running", "completed", "failed", "cancelled")]
 
 
 def queue_data_repair(subscription_id, file_path="", code=""):
@@ -5747,7 +6526,185 @@ def queue_data_repair(subscription_id, file_path="", code=""):
     return public_repair_job(job)
 
 
-def plan_video_archive(root, videos, downloader, task_cache, records):
+def repair_has_not_started(job):
+    return job.get("state") == "queued" and not (job.get("started_at") or job.get("log_round_started"))
+
+
+def pending_mteam_retry(cooldown):
+    return bool(cooldown.get("retry_at") and cooldown.get("resume", True))
+
+
+def priority_repair_id(cooldown):
+    return cooldown.get("repair_job_id") if pending_mteam_retry(cooldown) else None
+
+
+def queue_check_entry(request, names, *, state="queued"):
+    subscription_id = request.get("subscription_id", "")
+    return {
+        "id": request["queue_id"] if state == "queued" else request["run_id"], "type": "check",
+        "scope": "subscription" if subscription_id else "all", "subscription_id": subscription_id,
+        "performer": (request.get("performer") or names.get(subscription_id, "已删除的订阅")) if subscription_id else "",
+        "queued_at": request.get("created_at", ""), "started_at": request.get("started_at", ""),
+        "completed_at": request.get("completed_at", ""), "trigger": request.get("trigger", ""),
+        "state": state, "can_cancel": state == "queued", "can_sort": state == "queued",
+    }
+
+
+def queue_repair_entry(job):
+    path = job.get("path")
+    state = job["state"]
+    if state == "running" and job.get("phase") == "waiting_retry":
+        state = "waiting_retry"
+    elif state == "queued" and not repair_has_not_started(job):
+        state = "resuming"
+    return {
+        "id": job["job_id"], "type": "repair", "scope": "file" if path else "subscription",
+        "subscription_id": job["subscription_id"], "performer": job["performer"],
+        "code": job.get("code", ""), "filename": Path(path).name if path else "",
+        "queued_at": job.get("queued_at", ""), "started_at": job.get("started_at", ""),
+        "completed_at": job.get("completed_at", ""), "state": state, "can_cancel": state == "queued",
+        "can_sort": state in ("queued", "resuming"),
+    }
+
+
+def queue_history_cutoff():
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).isoformat(timespec="seconds")
+
+
+def save_completed_queue_task(entry):
+    try:
+        with closing(connect_log_database()) as connection, connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO completed_queue_tasks(id, completed_at, entry_json) VALUES (?, ?, ?)",
+                (entry["id"], entry["completed_at"], json.dumps(entry, ensure_ascii=False)),
+            )
+            connection.execute("DELETE FROM completed_queue_tasks WHERE completed_at < ?", (queue_history_cutoff(),))
+    except (sqlite3.Error, OSError) as error:
+        print(f"AVSubscribe: cannot save completed task {entry['id']}: {error}", file=sys.stderr)
+
+
+def completed_queue_tasks(status, jobs, names):
+    cutoff = queue_history_cutoff()
+    with closing(connect_log_database()) as connection:
+        history = {identifier: json.loads(entry) for identifier, entry in connection.execute(
+            """SELECT id, entry_json FROM completed_queue_tasks WHERE completed_at >= ?
+               ORDER BY completed_at DESC, rowid DESC""", (cutoff,),
+        )}
+    # Older installations retain the latest check and a limited number of repair jobs.
+    if status.get("state") == "completed" and status.get("run_id") and status.get("completed_at", "") >= cutoff:
+        history.setdefault(status["run_id"], queue_check_entry(status, names, state="completed"))
+    for job in jobs.values():
+        if job.get("state") == "completed" and job.get("completed_at", "") >= cutoff:
+            history.setdefault(job["job_id"], queue_repair_entry(job))
+    return sorted(history.values(), key=lambda task: task["completed_at"], reverse=True)
+
+
+def list_task_queue():
+    names = {item["id"]: item["performer"] for item in list_subscriptions()}
+    with file_lock():
+        requests = read_scan_requests()
+        if assign_check_queue_ids(requests):
+            save_scan_requests(requests)
+        jobs = read_repair_jobs()
+        status = read_json(STATUS_FILE, {})
+        cooldown = read_json(MTEAM_LIMIT_FILE, {})
+    retry_job_id = priority_repair_id(cooldown)
+    items = []
+    for request in requests:
+        if is_check_request(request):
+            items.append(queue_check_entry(request, names))
+        elif request.get("action") == "repair_data":
+            job = jobs.get(request.get("job_id"), {})
+            if job.get("state") == "queued" and job["job_id"] != retry_job_id:
+                items.append(queue_repair_entry(job))
+    active = []
+    if status.get("run_id") and status.get("state") in ("running", "waiting_retry"):
+        active.append(queue_check_entry(status, names, state=status["state"]))
+    for job in jobs.values():
+        if job.get("state") == "running":
+            active.append(queue_repair_entry(public_repair_job(job)))
+        elif job.get("state") == "queued" and job["job_id"] == retry_job_id:
+            state = "waiting_retry" if float(cooldown["retry_at"]) > time.time() else "running"
+            active.append(queue_repair_entry({**job, "state": "running", "phase": state}))
+    completed = completed_queue_tasks(status, jobs, names)
+    completed_ids = {task["id"] for task in completed}
+    return {
+        "items": [task for task in items if task["id"] not in completed_ids],
+        "active": [task for task in active if task["id"] not in completed_ids], "completed": completed,
+    }
+
+
+def reorder_queued_tasks(payload):
+    order = payload.get("order") if isinstance(payload, dict) else None
+    if (not isinstance(order, list) or len(order) > 100
+            or not all(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier) for identifier in order)
+            or len(set(order)) != len(order)):
+        raise AppError("任务队列顺序无效。")
+    with file_lock():
+        requests = read_scan_requests()
+        assigned_ids = assign_check_queue_ids(requests)
+        jobs = read_repair_jobs()
+        retry_job_id = priority_repair_id(read_json(MTEAM_LIMIT_FILE, {}))
+        movable = {}
+        for index, request in enumerate(requests):
+            if is_check_request(request):
+                movable[request["queue_id"]] = index
+            elif request.get("action") == "repair_data":
+                identifier = request.get("job_id")
+                if identifier != retry_job_id and jobs.get(identifier, {}).get("state") == "queued":
+                    movable[identifier] = index
+        if movable.keys() != set(order):
+            raise TaskQueueConflict("等待队列已变化，请刷新后重新排序。")
+        if list(movable) != order:
+            sorted_requests = [requests[movable[identifier]] for identifier in order]
+            for index, request in zip(movable.values(), sorted_requests):
+                requests[index] = request
+            save_scan_requests(requests)
+        elif assigned_ids:
+            save_scan_requests(requests)
+    return {"order": order}
+
+
+def cancel_queued_task(identifier):
+    if not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        raise AppError("无效的队列任务 ID。")
+    names = {item["id"]: item["performer"] for item in list_subscriptions()}
+    conflict = "任务已开始或已离开队列。"
+    job = None
+    with file_lock():
+        requests = read_scan_requests()
+        request = next((item for item in requests if (
+            item.get("queue_id") == identifier if is_check_request(item)
+            else item.get("action") == "repair_data" and item.get("job_id") == identifier
+        )), None)
+        if request is None:
+            raise TaskQueueConflict(conflict)
+        if is_check_request(request):
+            subscription_id = request.get("subscription_id", "")
+            performer = names.get(subscription_id, "")
+            message = "已取消待执行的订阅检查。" if subscription_id else "已取消待执行的全局检查。"
+            event = "check_queue_cancelled"
+        else:
+            job = read_repair_jobs().get(identifier, {})
+            if not repair_has_not_started(job) or identifier == priority_repair_id(read_json(MTEAM_LIMIT_FILE, {})):
+                raise TaskQueueConflict(conflict)
+            performer = job["performer"]
+            scope = f"单文件修复 · {Path(job['path']).name}" if job.get("path") else "整订阅修复"
+            message = f"已取消待执行的{scope}。"
+            event = "repair_cancelled"
+            job.update(state="cancelled", phase="cancelled", completed_at=now_iso(), message=message)
+            # A restart must not recover this job even if the queue rewrite is interrupted.
+            save_repair_job(job)
+        requests.remove(request)
+        save_scan_requests(requests)
+    log_event(message, event=event, subscription=performer)
+    result = {"id": identifier, "state": "cancelled", "message": message, "status": get_status()}
+    if job is not None:
+        result["job"] = public_repair_job(job)
+    return result
+
+
+def plan_video_archive(root, videos, downloader, task_cache, records, *, repair_subscription_id=None):
     targets = {}
     ancestors = {}
     skipped = []
@@ -5772,7 +6729,16 @@ def plan_video_archive(root, videos, downloader, task_cache, records):
     if not targets:
         return [], skipped
 
-    tasks = check_task_snapshot(downloader, task_cache)
+    bound = {}
+    if repair_subscription_id is not None:
+        bindings = repair_video_bindings(repair_subscription_id, records, {str(path): item for path, item in targets.items()})
+        bound = {Path(path): value[3] for path, value in bindings.items() if value[3]}
+    targets_by_hash = {}
+    for video, info_hash in bound.items():
+        targets_by_hash.setdefault(info_hash, set()).add(video)
+    tasks = repair_tasks_by_hash(downloader, task_cache, set(targets_by_hash))
+    if len(bound) < len(targets):
+        tasks.update(check_task_snapshot(downloader, task_cache))
     file_lists = task_cache.setdefault("id_file_lists", {})
     owners = {}
     task_destinations = {}
@@ -5790,7 +6756,9 @@ def plan_video_archive(root, videos, downloader, task_cache, records):
             content = Path(content_value).resolve()
             covered = {content} if content in targets else ancestors.get(content)
         else:
-            continue
+            content, covered = None, None
+        if bound:
+            covered = ((covered or set()) - bound.keys()) | targets_by_hash.get(info_hash, set())
         if not covered:
             continue
         matched = covered
@@ -5803,7 +6771,7 @@ def plan_video_archive(root, videos, downloader, task_cache, records):
                 if not relative_files or any(path.anchor or not path.parts or ".." in path.parts for path in relative_files):
                     raise ValueError("种子文件清单为空或包含无效路径。")
                 matched = {(save / path).resolve() for path in relative_files}.intersection(covered)
-                if content in targets and content not in matched:
+                if content in covered and content not in matched:
                     matched, relative_files = covered, []
             except (AppError, AttributeError, OSError, TypeError, KeyError, ValueError):
                 relative_files = []
@@ -5838,6 +6806,11 @@ def plan_video_archive(root, videos, downloader, task_cache, records):
 
     for video, target in sorted(targets.items()):
         if video not in owners:
+            if info_hash := bound.get(video):
+                reason = ("已绑定的 qBittorrent 任务路径与本地文件不匹配，请检查路径映射"
+                          if info_hash in tasks else "按已保存哈希未找到 qBittorrent 任务")
+                skipped.append(f"{video.name}：{reason}，已保留原位置。")
+                continue
             record = records.get(target["code"], {})
             local_files = record.get("local_files") or {}
             tracked = (local_files.get(str(video)) or {}).get("torrent_hash")
@@ -5979,7 +6952,10 @@ def archive_subscription_videos(subscription, videos, downloader, task_cache, al
 
     if "archive_plans" not in job:
         try:
-            plans, warnings = plan_video_archive(root, videos, downloader, task_cache, all_records.get(subscription["id"], {}))
+            plans, warnings = plan_video_archive(
+                root, videos, downloader, task_cache, all_records.get(subscription["id"], {}),
+                repair_subscription_id=subscription["id"] if repair_job is not None else None,
+            )
         except (AppError, OSError) as error:
             plans, warnings = [], [f"无法核对影片归档路径：{error}"]
         job["archive_plans"] = plans
@@ -6100,39 +7076,53 @@ def repair_subscription_data(job, downloader=None):
             event="repair_matching_started", subscription=performer,
         )
         progress("matching", 0, len(targets), "正在逐文件核对 qBittorrent 注释中的 M-Team ID。")
-        query_targets = {path: {"path": Path(path), "code": value["code"]} for path, value in targets.items()}
-        try:
-            matches, hashes, ambiguous, _checked, _errors = match_qbittorrent_file_ids(
-                query_targets, downloader, task_cache=task_cache, progress_callback=progress,
-                settings=settings, performer=performer,
-            ) if query_targets else ({}, {}, set(), 0, 0)
-        except (AppError, OSError) as error:
-            matches, hashes, ambiguous = {}, {}, set()
+        bindings = repair_video_bindings(subscription["id"], records, targets)
+        by_hash = {path: binding for path, binding in bindings.items() if binding[3]}
+        by_path = {path: value for path, value in targets.items() if path not in by_hash}
+        log_event(f"qBittorrent 核对方式：{len(by_hash)} 个文件按已保存哈希查询，{len(by_path)} 个无哈希文件按路径匹配。",
+                  event="repair_progress", subscription=performer)
+        matches, hashes, ambiguous = {}, {}, set()
+
+        def report_downloader_error(error):
             message = f"qBittorrent 查询失败，将沿用已有逐文件 ID：{error}"
             job.setdefault("errors", []).append(message)
             log_event(message, level="warning", event="repair_downloader_failed", subscription=performer)
-        database = connect_video_database()
-        try:
-            saved_ids = {str(Path(path).resolve()): identifier for path, identifier in database.execute(
-                "SELECT path, mteam_id FROM local_video_files WHERE subscription_id = ?", (subscription["id"],))}
-        finally:
-            database.close()
+
+        if by_hash:
+            try:
+                matches.update(match_repair_hash_ids(by_hash, downloader, task_cache, settings, performer))
+                hashes.update((path, by_hash[path][3]) for path in matches)
+            except (AppError, OSError) as error:
+                report_downloader_error(error)
+        if by_path:
+            try:
+                path_matches, path_hashes, ambiguous, _checked, _errors = match_qbittorrent_file_ids(
+                    by_path, downloader, task_cache=task_cache, progress_callback=progress,
+                    settings=settings, performer=performer,
+                )
+                matches.update(path_matches)
+                hashes.update(path_hashes)
+            except (AppError, OSError) as error:
+                report_downloader_error(error)
+
         for path, target in targets.items():
             files = records.setdefault(target["code"], {"code": target["code"]}).setdefault("local_files", {})
-            saved_key = next((key for key in files if str(Path(key).resolve()) == path), path)
-            previous = files.get(saved_key, {})
-            old_id = str(previous.get("id") or saved_ids.get(path) or "")
+            saved_key, previous, old_id, stored_hash = bindings[path]
             outcome = job["outcomes"].setdefault(path, {})
             if path in ambiguous:
                 problem(path, "多个种子对该文件给出不同 ID，保留原数据并跳过。", "skipped")
                 continue
-            identifier = str(matches.get(path) or old_id)
+            manual_id = old_id if previous.get("id_source") == "manual" else ""
+            identifier = manual_id or str(matches.get(path) or old_id)
             if not identifier.isdigit():
-                problem(path, "未匹配到种子且没有逐文件 M-Team ID，已跳过。", "skipped")
+                reason = "未能从已绑定的种子确认 M-Team ID" if stored_hash else "未按路径匹配到种子"
+                problem(path, f"{reason}，且没有逐文件 M-Team ID，已跳过。", "skipped")
                 continue
             updated = dict(previous) if identifier == old_id else {}
             updated["id"] = identifier
-            if path in matches:
+            if info_hash := hashes.get(path) or stored_hash:
+                updated["torrent_hash"] = info_hash
+            if path in matches and not manual_id:
                 updated.update({"torrent_hash": hashes[path], "id_source": "qbittorrent_file"})
             files[saved_key] = updated
             target.update({"id": identifier, "record_path": saved_key})
@@ -6173,7 +7163,9 @@ def repair_subscription_data(job, downloader=None):
                     raise AppError(detail_errors[identifier])
                 if identifier not in detail_cache:
                     try:
-                        detail = mteam_detail(identifier, token, force_refresh=True)
+                        detail = mteam_detail(
+                            identifier, token, force_refresh=not settings["repair_use_api_cache"],
+                        )
                         enriched = enrich_candidate_from_detail({"id": identifier, "code": code,
                             "title": detail.get("name") or detail.get("title") or code, "rank": [0, 0, 0]}, token, detail)
                         detail_cache[identifier] = candidate_metadata(enriched)
@@ -6280,20 +7272,29 @@ def local_video_sidecars_subtitles(path):
 
 def run_data_repair_request(request, downloader=None):
     job = read_repair_jobs().get(request.get("job_id"))
-    if not job or job.get("state") == "completed":
+    if not job or job.get("state") not in ("queued", "running"):
         return
-    previous = {name: getattr(MTEAM_POLL_CACHE, name, None) for name in ("active", "performer", "repair_job_id", "execution")}
+    previous = {name: getattr(MTEAM_POLL_CACHE, name, None)
+                for name in ("active", "performer", "repair_job_id", "execution")}
+    previous["round_id"] = getattr(MTEAM_POLL_CACHE, "round_id", "")
+    scope_label = f"单文件修复 · {Path(job['path']).name}" if job.get("path") else "整订阅修复"
+    separator_scope = f"单文件修复 · {job['code']}" if job.get("path") else scope_label
     MTEAM_POLL_CACHE.active = {"details": {}, "options": {}}
     MTEAM_POLL_CACHE.performer = job["performer"]
     MTEAM_POLL_CACHE.repair_job_id = job["job_id"]
     MTEAM_POLL_CACHE.execution = CheckContext()
-    job.update({"state": "running", "started_at": job.get("started_at") or now_iso()})
-    save_repair_job(job)
-    log_event(
-        f"开始修复数据：范围 {job.get('scope', 'subscription')}，任务 {job['job_id']}，已保存目标 {len(job.get('targets', {}))} 个，阶段 {job.get('phase', 'queued')}。",
-        event="repair_started", subscription=job["performer"],
-    )
+    MTEAM_POLL_CACHE.round_id = f"repair-{job['job_id']}"
     try:
+        resuming = job.get("log_round_started", False)
+        if not resuming:
+            log_event(f"本轮修复开始 · {separator_scope}", event="run_separator", subscription=job["performer"])
+            job["log_round_started"] = True
+        job.update({"state": "running", "started_at": job.get("started_at") or now_iso()})
+        save_repair_job(job)
+        log_event(
+            f"{'继续' if resuming else '开始'}修复数据：{scope_label}，已保存目标 {len(job.get('targets', {}))} 个。",
+            event="repair_resumed" if resuming else "repair_started", subscription=job["performer"],
+        )
         log_event("正在检查此修复任务是否处于 M-Team 限流冷却。", event="repair_cooldown_check", subscription=job["performer"])
         cooldown = read_json(MTEAM_LIMIT_FILE, {})
         if cooldown.get("repair_job_id") == job["job_id"] and float(cooldown.get("retry_at", 0) or 0) > time.time():
@@ -6325,25 +7326,36 @@ def run_data_repair_request(request, downloader=None):
         job.update({"state": "failed", "message": f"数据修复失败：{error}", "completed_at": now_iso()})
         log_event(job["message"], level="error", event="repair_failed", subscription=job["performer"])
     finally:
-        save_repair_job(job)
-        cooldown = read_json(MTEAM_LIMIT_FILE, {})
-        if cooldown.get("repair_job_id") == job["job_id"] and job["state"] in ("completed", "failed"):
-            MTEAM_LIMIT_FILE.unlink(missing_ok=True)
-        for name, value in previous.items():
-            setattr(MTEAM_POLL_CACHE, name, value)
+        try:
+            save_repair_job(job)
+            if job["state"] == "completed":
+                save_completed_queue_task(queue_repair_entry(job))
+            if job["state"] in ("completed", "failed"):
+                outcome = "完成" if job["state"] == "completed" else "失败"
+                log_event(f"本轮修复结束 · {separator_scope} · {outcome}",
+                          event="run_separator", subscription=job["performer"])
+                if read_json(MTEAM_LIMIT_FILE, {}).get("repair_job_id") == job["job_id"]:
+                    MTEAM_LIMIT_FILE.unlink(missing_ok=True)
+        finally:
+            for name, value in previous.items():
+                setattr(MTEAM_POLL_CACHE, name, value)
 
 
 def recover_data_repairs():
     with file_lock():
+        jobs = read_repair_jobs()
         requests = read_scan_requests()
-        for job in read_repair_jobs().values():
+        requests = [item for item in requests if item.get("action") != "repair_data"
+                    or jobs.get(item.get("job_id"), {}).get("state") in ("queued", "running")]
+        for job in jobs.values():
             if job.get("state") not in ("queued", "running"):
                 continue
             if not any(value.get("job_id") == job["job_id"] for value in requests):
-                requests.append({"action": "repair_data", "job_id": job["job_id"], "subscription_id": job["subscription_id"]})
+                requests.append({"action": "repair_data", "job_id": job["job_id"], "subscription_id": job["subscription_id"],
+                                 "created_at": job.get("queued_at", "")})
             job.update({"state": "queued", "message": "后台恢复后继续未完成的数据修复。"})
             save_repair_job(job)
-        write_json(REQUEST_FILE, requests)
+        save_scan_requests(requests)
 
 
 def get_subscription_video_cover(subscription_id, code, file_path):
@@ -6375,6 +7387,7 @@ def get_subscription_video_cover(subscription_id, code, file_path):
     read_image_detail(image_metadata, subscription["performer"], token, {}, normalize_code(code))
     image_metadata = {key: image_metadata[key] for key in (
         "cover_url", "cover_checked", "screenshot_urls", "dmm_code",
+        "cover_source_mteam_id", "screenshot_source_mteam_id",
         "dmm_detail_checked", "dmm_lookup_checked", "dmm_source_mteam_id",
     ) if key in image_metadata}
     cover = image_metadata["cover_url"]
@@ -6817,6 +7830,7 @@ def cache_local_file_mteam_metadata(subscription, local_releases, search_results
     for candidate in search_results:
         candidates_by_code.setdefault(candidate["code"], []).append(candidate)
     for code, items in local_releases.items():
+        check_requested_stop()
         record = records.get(code)
         if record is None:
             continue
@@ -6999,10 +8013,11 @@ def prepare_local_wash_metadata(releases, record_sources, token, performer, forc
             continue
         prepared[code] = [{key: value for key, value in item.items() if key != "_wash_skip_reason"} for item in items]
         reasons = []
+        unbound_reasons = []
         bound = 0
         for item in prepared[code]:
             path = Path(item["path"])
-            if item.get("_id_binding_error"):
+            if item.get("_id_binding_error") and not item.get("_id_binding_missing"):
                 reasons.append(f"{path.name}：{item['_id_binding_error']}，保留文件")
                 continue
             path_key = str(path.resolve())
@@ -7019,8 +8034,11 @@ def prepare_local_wash_metadata(releases, record_sources, token, performer, forc
                 reasons.append(f"{path.name} 的逐文件 M-Team ID 冲突")
                 continue
             if not matches:
-                if number_only_id:
-                    reasons.append(f"{path.name} 缺少逐文件 M-Team ID，不能套用同番号其他版本的信息，请先补全 ID")
+                if item.get("_id_binding_missing"):
+                    unbound_reasons.append(f"{path.name}：{item['_id_binding_error']}")
+                elif number_only_id:
+                    unbound_reasons.append(f"{path.name} 缺少逐文件 M-Team ID，不能套用番号级绑定")
+                item.pop("mteam_id", None)
                 item["rank_source"] = "NFO/文件名"
                 continue
             bound += 1
@@ -7064,8 +8082,8 @@ def prepare_local_wash_metadata(releases, record_sources, token, performer, forc
                 raise
             except (AppError, OSError, TypeError, ValueError) as error:
                 reasons.append(f"{path.name}（M-Team ID {identifier}）核对失败：{error}")
-        if bound and bound != len(items):
-            reasons.append("部分文件没有独立的 M-Team ID，请先补全 ID 后再比较")
+        if not bound:
+            reasons.extend(unbound_reasons)
         if reasons:
             for item in prepared[code]:
                 item["_wash_skip_reason"] = "；".join(dict.fromkeys(reasons))
@@ -7079,7 +8097,56 @@ def local_wash_description(item):
     return f"{Path(item['path']).name}（M-Team ID {identifier}，{rank}，依据：{source}）"
 
 
+def local_video_torrent_hashes(video_path):
+    target = str(Path(video_path).resolve())
+    connection = connect_video_database()
+    try:
+        rows = connection.execute(
+            "SELECT DISTINCT torrent_hash FROM local_video_files WHERE path=? AND torrent_hash<>''",
+            (target,),
+        ).fetchall()
+        if not rows:
+            target_key = os.path.normcase(os.path.realpath(target))
+            rows = [
+                (info_hash,) for path, info_hash in connection.execute(
+                    "SELECT path, torrent_hash FROM local_video_files WHERE torrent_hash<>''"
+                )
+                if os.path.normcase(os.path.realpath(path)) == target_key
+            ]
+        return sorted({str(row[0]).strip().lower() for row in rows if row[0]})
+    finally:
+        connection.close()
+
+
+def save_local_video_torrent_hash(video_path, info_hash):
+    info_hash = str(info_hash or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", info_hash):
+        return
+    target_key = os.path.normcase(os.path.realpath(video_path))
+    connection = connect_video_database()
+    try:
+        with connection:
+            rows = connection.execute(
+                "SELECT subscription_id, code, path FROM local_video_files WHERE torrent_hash=''"
+            ).fetchall()
+            connection.executemany(
+                """UPDATE local_video_files SET torrent_hash=?
+                   WHERE subscription_id=? AND code=? AND path=? AND torrent_hash=''""",
+                ((info_hash, subscription_id, code, path)
+                 for subscription_id, code, path in rows
+                 if os.path.normcase(os.path.realpath(path)) == target_key),
+            )
+    finally:
+        connection.close()
+
+
 def local_task_for_video(video_path, tasks, downloader=None):
+    stored_hashes = local_video_torrent_hashes(video_path)
+    if stored_hashes:
+        # An indexed hash is authoritative. Do not fall back to path heuristics if
+        # qBittorrent no longer has that task; otherwise a different seed can match.
+        return [(info_hash, tasks[info_hash]) for info_hash in stored_hashes if info_hash in (tasks or {})]
+
     video = Path(video_path).resolve()
     matches = []
     code = normalize_code(video.stem) or next(
@@ -7114,10 +8181,12 @@ def local_task_for_video(video_path, tasks, downloader=None):
             if (save_path / relative_path).resolve() == video:
                 matches.append((str(info_hash).lower(), task))
                 break
+    if len(matches) == 1:
+        save_local_video_torrent_hash(video, matches[0][0])
     return matches
 
 
-def remove_local_release_task(video_path, downloader, tasks, all_records):
+def remove_local_release_task(video_path, downloader, tasks, all_records, *, retained_path):
     matches = local_task_for_video(video_path, tasks, downloader)
     if not matches:
         return ""
@@ -7127,6 +8196,8 @@ def remove_local_release_task(video_path, downloader, tasks, all_records):
     if not task.get("complete"):
         raise AppError("对应下载任务尚未完成，已保留任务和本地文件。")
     content_path = Path(str(task.get("content_path", "") or "")).resolve()
+    if content_path == Path(retained_path).resolve():
+        return ""
     if content_path.is_dir():
         contained_videos = [item.resolve() for item in list_local_video_files(str(content_path))]
         if contained_videos != [Path(video_path).resolve()]:
@@ -7149,7 +8220,8 @@ def remove_local_release_task(video_path, downloader, tasks, all_records):
 
 
 @measure_stage("wash")
-def wash_local_duplicate_releases(download_dir, releases, performer="", downloader=None, tasks=None, all_records=None):
+def wash_local_duplicate_releases(download_dir, releases, performer="", downloader=None, tasks=None, all_records=None,
+                                  allowed_dirs=None):
     kept = {}
     for code, items in releases.items():
         if len(items) < 2:
@@ -7161,18 +8233,21 @@ def wash_local_duplicate_releases(download_dir, releases, performer="", download
             log_event(f"跳过 {code} 本地洗版，保留全部文件：{skip_reason}", level="warning", event="local_wash_skipped", subscription=performer)
             continue
         ranked = [(local_wash_rank(item.get("rank")), item) for item in items]
-        best_rank = max((rank for rank, _item in ranked), default=(0, 0, 0))
-        best_items = [item for rank, item in ranked if rank == best_rank]
-        winner = max(best_items, key=lambda item: str(item["path"]))
+        best_rank, winner = max(
+            ranked, key=lambda entry: (bool(entry[1].get("mteam_id")), entry[0], str(entry[1]["path"])),
+        )
         remaining = []
         for rank, item in ranked:
             if item is winner:
                 remaining.append(item)
                 continue
-            if rank[:2] == (0, 0) and best_rank[:2] != (0, 0):
+            replace_unbound = bool(winner.get("mteam_id")) and not item.get("mteam_id")
+            if not replace_unbound and rank[:2] == (0, 0) and best_rank[:2] != (0, 0):
                 remaining.append(item)
                 continue
             try:
+                if Path(item["path"]).resolve() == Path(winner["path"]).resolve():
+                    continue
                 for checked_item in (winner, item):
                     checked_path = Path(checked_item["path"])
                     stat = checked_path.stat()
@@ -7180,10 +8255,15 @@ def wash_local_duplicate_releases(download_dir, releases, performer="", download
                         raise AppError("比较后视频文件发生变化，已停止清理")
                 if isinstance(downloader, CheckDownloader):
                     tasks = downloader.list_tasks()
-                removed_hash = remove_local_release_task(item["path"], downloader, tasks, all_records) if downloader else ""
-                remove_local_releases([item["path"]], download_dir, code, [download_dir])
+                removed_hash = remove_local_release_task(
+                    item["path"], downloader, tasks, all_records, retained_path=winner["path"],
+                ) if downloader else ""
+                remove_local_releases([item["path"]], download_dir, code, allowed_dirs or [download_dir])
                 task_note = f"并已从 qBittorrent 删除任务及其已下载文件 {removed_hash}" if removed_hash else ""
-                reason = local_wash_reason(item.get("rank"), winner.get("rank"))
+                reason = (
+                    "补绑后仍无逐文件 M-Team ID，优先保留已绑定版本" if replace_unbound
+                    else local_wash_reason(item.get("rank"), winner.get("rank"))
+                )
                 log_event(
                     f"本地洗版原因：{reason}；保留：{local_wash_description(winner)}；已删除文件 {local_wash_description(item)}及其 NFO/字幕。{task_note}",
                     subscription=performer,
@@ -7760,7 +8840,40 @@ def _download_existing_local_subtitles(code, local_items, record, token, perform
             log_event(f"{code} 在 M-Team 字幕区没有找到可下载的中文字幕。", event="subtitle_not_found", subscription=performer)
 
 
-def submit_candidate(subscription, candidate, token, downloader, item, *, minimum_grade=None):
+class MTeamFreeleechGate:
+    def __init__(self, candidates, token):
+        self.token = token
+        self.initial = {str(item["id"]): item.get("_search_promotions") for item in candidates}
+        self.refreshed = {}
+
+    def require(self, candidate):
+        identifier = str(candidate["id"])
+        prefix = f"M-Team ID {identifier} 暂缓提交"
+        initial = self.initial.get(identifier)
+        if initial is None:
+            raise MTeamFreeleechDeferred(f"{prefix}：搜索结果缺少免费状态。")
+        query = (initial.keyword, initial.uncensored_only)
+        snapshot = self.refreshed.get(query, initial)
+        if snapshot.needs_refresh(identifier):
+            check_requested_stop()
+            try:
+                _, snapshot = mteam_search_page(initial.keyword, self.token, uncensored_only=initial.uncensored_only)
+            except (MTeamRateLimitError, MTeamRequestInterrupted):
+                raise
+            except AppError as error:
+                raise MTeamFreeleechDeferred(f"{prefix}：刷新搜索结果失败。{error}") from error
+            self.refreshed[query] = snapshot
+        offer = snapshot.offers.get(identifier)
+        if offer is None:
+            raise MTeamFreeleechDeferred(f"{prefix}：刷新搜索结果后找不到该种子。")
+        now = time.time()
+        expiries = mteam_promotions.freeleech_expiries(offer, now)
+        if not any(now < end for end in expiries):
+            reason = "免费活动已结束" if expiries else "搜索结果未确认该种子当前免费"
+            raise MTeamFreeleechDeferred(f"{prefix}：{reason}。")
+
+
+def submit_candidate(subscription, candidate, token, downloader, item, *, minimum_grade=None, freeleech_gate=None):
     context = check_context()
     generation = context.generation if context is not None else 0
     root = subscription["download_dir"]
@@ -7786,15 +8899,23 @@ def submit_candidate(subscription, candidate, token, downloader, item, *, minimu
     if not clean_candidate.get("subtitle"):
         clean_candidate["subtitle"] = str(next((detail.get(key) for key in ("smallDescr", "small_descr", "subtitle", "subTitle") if detail.get(key)), "") or "")
     clean_candidate["subtitle_checked"] = True
+    if freeleech_gate is not None:
+        freeleech_gate.require(candidate)
     torrent_data = fetch_torrent(candidate["id"], token)
     check_requested_stop()
-    if context is not None and context.generation != generation:
+    while True:
+        if freeleech_gate is not None:
+            freeleech_gate.require(candidate)
+        if context is None or context.generation == generation:
+            break
+        generation = context.generation
         if signatures is not None and signatures != candidate_file_signatures(find_local_releases(root, code)):
             raise AppError(f"{code} 的本地文件在限流等待期间发生变化，下轮将重新判断是否提交。")
         hashes = [release["hash"] for key in ("current", "pending")
                   if (release := (item or {}).get(key)) and release.get("hash")]
         if hashes and isinstance(downloader, CheckDownloader):
             downloader.list_tasks(hashes)
+    check_requested_stop()
     download_dir = release_download_directory(subscription["download_dir"], candidate["code"])
     added = downloader.add(torrent_data, candidate["title"], download_dir)
     if isinstance(added, dict):
@@ -7936,13 +9057,13 @@ def bind_verified_candidate_to_local_file(current, candidate, local_items, recor
     return True
 
 
-def search_subscription_releases(keywords, token, performer):
+def search_subscription_releases(keywords, token, performer, *, uncensored_only=False):
     search_results = []
     seen_search_results = set()
     for keyword in keywords:
         check_requested_stop()
         log_event(f"正在搜索 M-Team：{keyword}。", event="mteam_search_started", subscription=performer)
-        matched_results = mteam_search(keyword, token)
+        matched_results = mteam_search(keyword, token, uncensored_only=uncensored_only)
         log_event(f"搜索“{keyword}”返回 {len(matched_results)} 条资源。", event="mteam_search_completed", subscription=performer)
         for item in matched_results:
             unique_id = str(item.get("id", "") or "")
@@ -7954,13 +9075,102 @@ def search_subscription_releases(keywords, token, performer):
     return search_results
 
 
+def mteam_labels_contain(labels, expected):
+    label_fields = ("name", "label", "labelName", "label_name", "tag", "text", "title", "value")
+    container_fields = ("data", "items", "labels", "list", "tags")
+    found = []
+
+    def collect(value):
+        if isinstance(value, dict):
+            for key in label_fields:
+                item = value.get(key)
+                if isinstance(item, str) and item.strip():
+                    found.append(item.strip())
+            for key in container_fields:
+                if key in value:
+                    collect(value[key])
+        elif isinstance(value, (list, tuple, set)):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str) and value.strip():
+            found.append(value.strip())
+
+    collect(labels)
+    target = expected.casefold()
+    return any(item.casefold() == target for item in found)
+
+
+def uncensored_keyword_match(text, keywords):
+    normalized = str(text or "").casefold()
+    for keyword in keywords:
+        terms = [term.casefold() for term in keyword.split() if term]
+        if terms and all(term in normalized for term in terms):
+            return True
+    return False
+
+
+def filter_uncensored_release_candidates(items, keywords, token, performer="", settings=None):
+    keywords = normalize_uncensored_keywords(keywords)
+    accepted = []
+    rejected_no_label = 0
+    rejected_no_keyword = 0
+    detail_failures = 0
+    details = {}
+    for original in items:
+        check_requested_stop()
+        candidate = dict(original)
+        # Production search results always carry labels_new (possibly empty).
+        # Preserve callers that already supply normalized candidates without raw
+        # search metadata; they cannot be evaluated by this M-Team-specific gate.
+        if "labels_new" not in candidate:
+            accepted.append(candidate)
+            continue
+        if not mteam_labels_contain(candidate.get("labels_new", []), "AI破解"):
+            rejected_no_label += 1
+            log_debug(settings or {}, f"{candidate.get('code', '未知番号')} 候选 {candidate.get('id', '')} 跳过：labelsNew 不含 AI破解 标签。", performer)
+            continue
+        small_descr = str(candidate.get("small_descr", "") or "")
+        if uncensored_keyword_match(small_descr, keywords):
+            accepted.append(candidate)
+            continue
+
+        identifier = str(candidate.get("id", "") or "")
+        try:
+            detail = candidate.get("_mteam_detail") or details.get(identifier)
+            if detail is None:
+                detail = mteam_detail(identifier, token)
+                details[identifier] = detail
+            descr = str(detail.get("descr") or detail.get("description") or "")
+        except (MTeamRateLimitError, MTeamRequestInterrupted):
+            raise
+        except AppError as error:
+            detail_failures += 1
+            log_debug(settings or {}, f"{candidate.get('code', '未知番号')} 候选 {identifier} 跳过：详情 descr 读取失败（{error}）。", performer)
+            continue
+
+        if uncensored_keyword_match(f"{small_descr}\n{descr}", keywords):
+            candidate["_mteam_detail"] = detail
+            accepted.append(candidate)
+        else:
+            rejected_no_keyword += 1
+            log_debug(settings or {}, f"{candidate.get('code', '未知番号')} 候选 {identifier} 跳过：smallDescr 与详情 descr 均不满足识别关键字条件。", performer)
+
+    if rejected_no_label or rejected_no_keyword or detail_failures:
+        log_event(
+            f"LTX 无码破解筛选：通过 {len(accepted)} 条，缺少 AI破解 标签 {rejected_no_label} 条，关键字不匹配 {rejected_no_keyword} 条，详情读取失败 {detail_failures} 条。",
+            event="uncensored_candidate_filter", subscription=performer,
+        )
+    return accepted
+
+
 def process_subscription(subscription, records, settings, downloader, results, refresh_existing_info=False,
                          local_scan_cache=None, local_task_cache=None, *, on_submission=None, deferred_subtitles=None):
     if deferred_subtitles is None:
         deferred_subtitles = []
     if local_task_cache is None:
         local_task_cache = {}
-    keywords = subscription_search_keywords(subscription)
+    skip_new_downloads = subscription.get("skip_new_downloads", False)
+    uncensored_only = subscription.get("uncensored_only", True)
     subscriptions_by_id = {item.get("id"): item for item in list_subscriptions() if item.get("id")}
     subscriptions_by_id[subscription["id"]] = subscription
     subscription_records = records.setdefault(subscription["id"], {})
@@ -8004,9 +9214,28 @@ def process_subscription(subscription, records, settings, downloader, results, r
         else:
             scanned = local_scan_cache[cache_key] if local_scan_cache is not None else scan_local_releases(directory)
         scans_by_directory[cache_key] = scanned
-    search_results = search_subscription_releases(keywords, settings["mteam_token"], subscription["performer"])
+    own_scan_key = os.path.realpath(subscription["download_dir"])
+    search_results = []
+    candidate_results = []
+    submission_options = {}
+    if skip_new_downloads:
+        log_event("已开启「仅刮削不下载」，跳过订阅搜索，处理本地影片资料并同步已有下载任务。",
+                  event="local_scan_downloads_disabled", subscription=subscription["performer"])
+    else:
+        keywords = subscription_search_keywords(subscription)
+        search_results = search_subscription_releases(
+            keywords, settings["mteam_token"], subscription["performer"], uncensored_only=uncensored_only,
+        )
+        candidate_results = search_results
+        if uncensored_only:
+            candidate_results = filter_uncensored_release_candidates(
+                search_results, settings.get("uncensored_keywords", ["LTX"]), settings["mteam_token"],
+                subscription["performer"], settings,
+            )
+        if settings.get("freeleech_only"):
+            submission_options["freeleech_gate"] = MTeamFreeleechGate(candidate_results, settings["mteam_token"])
     context = check_context()
-    candidates = best_candidates(search_results)
+    candidates = best_candidates(candidate_results)
     blacklist = set(subscription.get("blacklist", []))
     blocked_codes = sorted(candidates.keys() & blacklist)
     candidates = {code: candidate for code, candidate in candidates.items() if code not in blacklist}
@@ -8017,54 +9246,82 @@ def process_subscription(subscription, records, settings, downloader, results, r
         scanned = scans_by_directory[cache_key]
         if context is not None and cache_key not in context.scans:
             scanned = scan_local_releases(directory)
+        scans_by_directory[cache_key] = scanned
+    local_code_counts = {}
+    if settings.get("local_multi_disk_wash", False):
+        for scanned in scans_by_directory.values():
+            for code, items in scanned.items():
+                local_code_counts[code] = local_code_counts.get(code, 0) + len(items)
+    duplicate_codes = {code for code, count in local_code_counts.items() if count > 1}
+    for directory in local_dirs:
+        cache_key = os.path.realpath(directory)
+        scanned = scans_by_directory[cache_key]
         directory_owners = [
             owner for owner in local_subscriptions
             if os.path.realpath(owner.get("download_dir", "")) == cache_key
         ]
-        duplicates = {code for code, items in scanned.items() if len(items) > 1} if settings.get("local_multi_disk_wash") else set()
         for owner in directory_owners:
             owner_records = records.setdefault(owner["id"], {})
             bind_missing_local_mteam_ids(owner, scanned, owner_records, downloader, local_task_cache, settings,
-                                         priority_codes=candidates.keys() | duplicates, deferred_details=deferred_details)
-        if settings.get("local_multi_disk_wash", False):
-            if duplicates:
-                directory_records = [
-                    records.get(owner["id"], {}) for owner in directory_owners
-                ]
-                scanned = prepare_local_wash_metadata(
-                    scanned, directory_records, settings.get("mteam_token", ""),
-                    subscription["performer"], refresh_existing_info,
-                )
-            tasks = check_task_snapshot(downloader, local_task_cache) if duplicates else None
-            scanned = wash_local_duplicate_releases(
-                directory, scanned, subscription["performer"], downloader,
-                tasks, records,
-            )
-            if local_scan_cache is not None:
-                local_scan_cache[cache_key] = scanned
-        scans_by_directory[cache_key] = scanned
+                                         priority_codes=candidates.keys() | duplicate_codes, deferred_details=deferred_details)
         for code, items in scanned.items():
             local_releases.setdefault(code, []).extend(items)
+    if settings.get("local_multi_disk_wash", False):
+        duplicates = {code for code, items in local_releases.items() if len(items) > 1}
+        if duplicates:
+            local_before = sum(len(local_releases[code]) for code in duplicates)
+            log_event(
+                f"本地洗版阶段开始：核对 {len(duplicates)} 个有重复文件的番号。",
+                event="local_wash_phase_started", subscription=subscription["performer"],
+            )
+            local_records = [records.get(owner["id"], {}) for owner in local_subscriptions]
+            local_releases = prepare_local_wash_metadata(
+                local_releases, local_records, settings.get("mteam_token", ""),
+                subscription["performer"], refresh_existing_info,
+            )
+            tasks = check_task_snapshot(downloader, local_task_cache)
+            local_releases = wash_local_duplicate_releases(
+                local_dirs[0], local_releases, subscription["performer"], downloader,
+                tasks, records, allowed_dirs=local_dirs,
+            )
+            kept_paths = {
+                str(Path(item["path"]).resolve())
+                for items in local_releases.values() for item in items
+            }
+            for cache_key, scanned in scans_by_directory.items():
+                for code, items in list(scanned.items()):
+                    retained = [item for item in items if str(Path(item["path"]).resolve()) in kept_paths]
+                    if retained:
+                        scanned[code] = retained
+                    else:
+                        scanned.pop(code, None)
+                if local_scan_cache is not None:
+                    local_scan_cache[cache_key] = scanned
+            local_after = sum(len(local_releases.get(code, ())) for code in duplicates)
+            log_event(
+                f"本地洗版阶段完成：核对 {len(duplicates)} 个番号，清理 {local_before - local_after} 个本地版本。",
+                event="local_wash_phase_completed", subscription=subscription["performer"],
+            )
     log_event(f"本地扫描完成，识别到 {sum(len(items) for items in local_releases.values())} 个视频、{len(local_releases)} 个番号。", event="local_scan_completed", subscription=subscription["performer"])
     refresh_codes = set(subscription_records) | set(local_releases)
-    tracked_codes = set(subscription_records) | set(local_releases)
     search_by_code = {}
-    for item in search_results:
+    for item in candidate_results:
         search_by_code.setdefault(item.get("code", ""), []).append(item)
-    for code in sorted(tracked_codes):
-        hits = search_by_code.get(code, [])
-        if not hits:
-            log_debug(settings, f"{code} 搜索诊断：此番号存在本地文件或订阅记录，但 M-Team 本轮搜索没有返回该番号候选。", subscription["performer"])
-            continue
-        summaries = "\n".join(describe_search_candidate(item, index) for index, item in enumerate(hits, 1))
-        log_debug(settings, f"{code} 搜索诊断：找到 {len(hits)} 个候选。\n{summaries}", subscription["performer"])
-    log_debug(settings, f"搜索词“{'；'.join(keywords)}”合并解析出 {len(candidates)} 个番号：{', '.join(sorted(candidates)) or '无'}。", subscription["performer"])
-    for code in sorted(set(candidates) & tracked_codes):
-        check_requested_stop()
-        chosen = candidates[code]
-        log_debug(settings, f"{code} 候选选择：{describe_search_candidate(chosen)}。", subscription["performer"])
-    if blocked_codes:
-        log_debug(settings, f"黑名单过滤番号：{', '.join(blocked_codes)}。", subscription["performer"])
+    if not skip_new_downloads:
+        for code in sorted(refresh_codes):
+            hits = search_by_code.get(code, [])
+            if not hits:
+                log_debug(settings, f"{code} 搜索诊断：此番号存在本地文件或订阅记录，但 M-Team 本轮搜索没有返回该番号候选。", subscription["performer"])
+                continue
+            summaries = "\n".join(describe_search_candidate(item, index) for index, item in enumerate(hits, 1))
+            log_debug(settings, f"{code} 搜索诊断：找到 {len(hits)} 个候选。\n{summaries}", subscription["performer"])
+        log_debug(settings, f"搜索词“{'；'.join(keywords)}”合并解析出 {len(candidates)} 个番号：{', '.join(sorted(candidates)) or '无'}。", subscription["performer"])
+        for code in sorted(candidates.keys() & refresh_codes):
+            check_requested_stop()
+            chosen = candidates[code]
+            log_debug(settings, f"{code} 候选选择：{describe_search_candidate(chosen)}。", subscription["performer"])
+        if blocked_codes:
+            log_debug(settings, f"黑名单过滤番号：{', '.join(blocked_codes)}。", subscription["performer"])
     refreshed_existing = {}
     def refresh_local_rank(code):
         check_requested_stop()
@@ -8282,6 +9539,10 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 subscription_records[code] = record
             except AppError as error:
                 log_event(f"{code} 无法复用共演订阅中的本地影片：{error}", level="warning", event="coappearance_link_failed", subscription=subscription["performer"])
+        coappearance_releases = [
+            item for item in coappearance_releases
+            if not subscriptions_by_id[item["subscription_id"]].get("skip_new_downloads", False)
+        ]
         if record and (record.get("current") or {}).get("local_existing") and coappearance_releases:
             current_local = record["current"]
             all_local_paths = list(dict.fromkeys([
@@ -8322,14 +9583,14 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 record["mteam_metadata"] = candidate_metadata(candidate)
         if record is None:
             try:
-                pending = submit_candidate(subscription, candidate, settings["mteam_token"], downloader, None)
+                pending = submit_candidate(subscription, candidate, settings["mteam_token"], downloader, None, **submission_options)
                 subscription_records[code] = {"code": code, "current": pending, "mteam_metadata": candidate_metadata(pending)}
                 if on_submission:
                     on_submission()
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "downloading", "message": pending.get("message", "已提交到下载器。")})
-            except (PerformerMismatchError, NonChineseCandidateError) as error:
+            except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
-            except MTeamRateLimitError:
+            except (MTeamRateLimitError, MTeamRequestInterrupted):
                 raise
             except AppError as error:
                 subscription_records[code] = {"code": code, "last_error": str(error), "retry_after": time.time() + 3600, "mteam_metadata": candidate_metadata(candidate)}
@@ -8352,7 +9613,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 try:
                     replacement = submit_candidate(
                         subscription, candidate, settings["mteam_token"], downloader, record,
-                        minimum_grade=wash_rank(pending["rank"]),
+                        minimum_grade=wash_rank(pending["rank"]), **submission_options,
                     )
                     if replacement.get("hash") != pending.get("hash"):
                         downloader.remove(pending["hash"], True)
@@ -8364,9 +9625,9 @@ def process_subscription(subscription, records, settings, downloader, results, r
                     if on_submission:
                         on_submission()
                     results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "upgrading", "message": record["pending"]["message"]})
-                except (PerformerMismatchError, NonChineseCandidateError) as error:
+                except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
                     results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
-                except MTeamRateLimitError:
+                except (MTeamRateLimitError, MTeamRequestInterrupted):
                     raise
                 except AppError as error:
                     if replacement and replacement.get("hash") != pending.get("hash"):
@@ -8382,14 +9643,14 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 log_debug(settings, f"跳过 {code}：仍在失败重试冷却期，剩余约 {int(record['retry_after'] - time.time())} 秒。", subscription["performer"])
                 continue
             try:
-                record["current"] = submit_candidate(subscription, candidate, settings["mteam_token"], downloader, record)
+                record["current"] = submit_candidate(subscription, candidate, settings["mteam_token"], downloader, record, **submission_options)
                 record.pop("last_error", None)
                 record.pop("retry_after", None)
                 if on_submission:
                     on_submission()
-            except (PerformerMismatchError, NonChineseCandidateError) as error:
+            except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
-            except MTeamRateLimitError:
+            except (MTeamRateLimitError, MTeamRequestInterrupted):
                 raise
             except AppError as error:
                 record["last_error"] = str(error)
@@ -8490,6 +9751,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
             log_wash_decision(f"准备提交更高版本（{reason}）")
             record["pending"] = submit_candidate(
                 subscription, candidate, settings["mteam_token"], downloader, record, minimum_grade=reference_grade,
+                **submission_options,
             )
             if coappearance_releases:
                 record["pending"]["shared_subscription_ids"] = list(dict.fromkeys(item["subscription_id"] for item in coappearance_releases))
@@ -8501,9 +9763,9 @@ def process_subscription(subscription, records, settings, downloader, results, r
             if on_submission:
                 on_submission()
             results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "upgrading", "message": record["pending"]["message"]})
-        except (PerformerMismatchError, NonChineseCandidateError) as error:
+        except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
             results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
-        except MTeamRateLimitError:
+        except (MTeamRateLimitError, MTeamRequestInterrupted):
             raise
         except AppError as error:
             record["last_error"] = str(error)
@@ -8513,8 +9775,9 @@ def process_subscription(subscription, records, settings, downloader, results, r
         log_event(f"排除非中文影片：跳过 {excluded_language} 个未确认有中文版本的番号。",
                   event="non_chinese_filtered", subscription=subscription["performer"])
     refresh_bound_local_details(deferred_details, settings["mteam_token"], subscription["performer"])
-    for code in sorted(refresh_codes - candidates.keys()):
-        refresh_local_rank(code)
+    if not skip_new_downloads:
+        for code in sorted(refresh_codes - candidates.keys()):
+            refresh_local_rank(code)
     existing_upgrade_records = {
         code: record for code, record in subscription_records.items()
         if record.get("pending")
@@ -8542,7 +9805,6 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 results.append({"subscription": subscription["performer"], **updated})
         log_event("已有洗版任务状态已核对。", event="downloader_sync_completed", subscription=subscription["performer"])
 
-    own_scan_key = os.path.realpath(subscription["download_dir"])
     for args in deferred_subtitles:
         check_requested_stop()
         _download_release_subtitles(*args)
@@ -8550,6 +9812,13 @@ def process_subscription(subscription, records, settings, downloader, results, r
     context = check_context()
     if context is not None and own_scan_key not in context.scans:
         own_local_releases = scan_local_releases(subscription["download_dir"])
+    if skip_new_downloads:
+        for code in own_local_releases:
+            subscription_records.setdefault(code, {"code": code})
+        cache_local_file_mteam_metadata(
+            subscription, own_local_releases, search_results, subscription_records,
+            settings["mteam_token"], refresh_existing_info,
+        )
     for code, items in own_local_releases.items():
         check_requested_stop()
         record = subscription_records.get(code)
@@ -8593,6 +9862,8 @@ def _run_poll_once_impl(status):
         subscriptions = list_subscriptions()
         if subscription_id:
             subscriptions = [item for item in subscriptions if item.get("id") == subscription_id]
+            if subscriptions:
+                status["performer"] = subscriptions[0]["performer"]
         records = read_json(RECORDS_FILE, {})
         cleanup_records = [records.get(subscription_id, {})] if subscription_id else records.values()
         for subscription_records in cleanup_records:
@@ -8623,6 +9894,25 @@ def _run_poll_once_impl(status):
         downloader = CheckDownloader(Downloader(settings["downloader"]), context, tracked_hashes)
         MTEAM_POLL_CACHE.downloader = downloader
         local_task_cache = context.task_cache
+        try:
+            classification = migrate_qb_subscription_task_classification(
+                downloader.downloader, records, list_subscriptions(),
+            )
+            if classification and not classification.get("already_migrated"):
+                log_event(
+                    f"qBittorrent 旧任务分类补齐完成：识别 {classification['tasks']} 个订阅任务，"
+                    f"新增标签 {classification['tagged']} 个，设置分类 {classification['categorized']} 个。",
+                    event="qb_subscription_classification_migrated",
+                    subscription="后台服务",
+                )
+        except (AppError, OSError, CheckStopped) as error:
+            if isinstance(error, CheckStopped):
+                raise
+            log_event(
+                f"qBittorrent 旧任务分类补齐失败，将在后续检查重试：{error}",
+                level="warning", event="qb_subscription_classification_migration_failed",
+                subscription="后台服务",
+            )
         for subscription in subscriptions:
             if subscription.get("id") in completed_subscription_ids:
                 continue
@@ -8800,6 +10090,8 @@ def run_poll(trigger, subscription_id="", refresh_existing_info=False, *, resume
             write_json(STATUS_FILE, status)
             if check_stop_requested(run_id):
                 CHECK_STOP_FILE.unlink(missing_ok=True)
+        if status["state"] == "completed":
+            save_completed_queue_task(queue_check_entry(status, {}, state="completed"))
         level, separator = {"failed": ("error", "结束 · 失败"), "stopped": ("warning", "结束 · 已停止")}.get(status["state"], ("success", "结束"))
         log_event(status["message"], level=level, event=status["state"])
         log_poll_round_separator(separator, trigger, subscription_id, round_id)
@@ -8966,7 +10258,7 @@ def scheduler_loop():
     while not STOP_SCHEDULER and not DISABLED_FILE.exists():
         try:
             cooldown = read_json(MTEAM_LIMIT_FILE, {})
-            retry_pending = bool(cooldown.get("retry_at")) and cooldown.get("resume", True)
+            retry_pending = pending_mteam_retry(cooldown)
             status = read_json(STATUS_FILE, {})
             unfinished = status if status.get("run_id") and status.get("state") in ("running", "waiting_retry") else None
             request = {} if retry_pending or unfinished else pop_scan_request()
@@ -9052,6 +10344,30 @@ def versioned_image_cache_control(query_string):
     return "no-store"
 
 
+def render_poster_watermark_preview(query_string):
+    # The preview always uses the bundled poster, with unsaved controls passed in the URL.
+    if len(query_string) > 256:
+        raise AppError("水印预览参数无效。")
+    query = urllib.parse.parse_qs(query_string, keep_blank_values=True)
+    resolution = query.get("resolution_label", ["4K"])[0]
+    if resolution not in {"4K", "1080P"}:
+        raise AppError("预览分辨率无效。")
+    labels, positions = [], {}
+    for kind, label in (("language", "外挂中文"), ("resolution", resolution), ("year", "2025")):
+        position = query.get(kind, [""])[0]
+        if not position:
+            continue
+        if position not in {"top_left", "top_right", "bottom_left", "bottom_right"}:
+            raise AppError("水印预览位置无效。")
+        positions[kind] = position
+        labels.append(label)
+    source = cover_images.read_file(WEB_ROOT / "poster-labels" / "preview-poster.png")
+    try:
+        return cover_images.crop_poster(source, ".png", labels, positions, already_cropped=True) if labels else source
+    except ValueError as error:
+        raise AppError(f"海报水印预览失败：{error}") from error
+
+
 def handle_request():
     path = request_path()
     method = os.environ.get("REQUEST_METHOD", "GET").upper()
@@ -9060,8 +10376,19 @@ def handle_request():
             result = public_settings()
         elif path == "/api/settings" and method == "POST":
             result = save_settings(read_body())
+        elif path == "/api/poster-watermark-preview" and method == "GET":
+            image = render_poster_watermark_preview(os.environ.get("QUERY_STRING", ""))
+            emit("200 OK", "image/png", image)
+            return
         elif path == "/api/actresses" and method == "GET":
-            result = list_actresses()
+            query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
+            if query.keys() & {"limit", "keyword", "after"}:
+                result = actress_page(query.get("keyword", [""])[0], query.get("limit", [50])[0],
+                                      query.get("after", [None])[0])
+            else:
+                result = list_actresses()
+        elif path == "/api/actresses/names" and method == "GET":
+            result = actress_name_options()
         elif path == "/api/actresses" and method == "POST":
             result = save_actress_translation(read_body())
         elif path == "/api/actresses/add" and method == "POST":
@@ -9076,6 +10403,14 @@ def handle_request():
             result = subscriptions_with_video_counts()
         elif path == "/api/subscriptions" and method == "POST":
             result = create_subscription(read_body())
+        elif path == "/api/subscriptions/order" and method == "POST":
+            result = save_subscription_order(read_body())
+        elif path == "/api/task-queue" and method == "GET":
+            result = list_task_queue()
+        elif path == "/api/task-queue/order" and method == "POST":
+            result = reorder_queued_tasks(read_body())
+        elif method == "DELETE" and (queue_route := re.fullmatch(r"/api/task-queue/([^/]+)", path)):
+            result = cancel_queued_task(queue_route[1])
         elif path == "/api/repair-jobs" and method == "GET":
             result = list_repair_jobs()
         elif path.startswith("/api/repair-jobs/") and method == "GET":
@@ -9145,6 +10480,11 @@ def handle_request():
             result = get_subscription_video_nfo(*nfo_request.groups(), read_body().get("path", ""))
         elif method == "POST" and (hardlinks := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/hardlinks", path)):
             result = get_subscription_video_hardlinks(*hardlinks.groups(), read_body().get("path", ""))
+        elif method == "POST" and (manual_bind := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/bind-mteam-id", path)):
+            payload = read_body()
+            result = bind_subscription_video_mteam_id(
+                manual_bind[1], manual_bind[2], payload.get("path", ""), payload.get("mteam_id", ""),
+            )
         elif path.startswith("/api/subscriptions/") and "/videos/" in path and path.endswith("/file-info") and method == "POST":
             subscription_id, code = path.removeprefix("/api/subscriptions/").removesuffix("/file-info").split("/videos/", 1)
             payload = read_body()
@@ -9217,6 +10557,8 @@ def handle_request():
             emit_json("404 Not Found", {"error": "找不到该接口。"})
             return
         emit_json("200 OK", result)
+    except TaskQueueConflict as error:
+        emit_json("409 Conflict", {"error": str(error)})
     except AppError as error:
         emit_json("400 Bad Request", {"error": str(error)})
     except (OSError, urllib.error.URLError, RuntimeError) as error:

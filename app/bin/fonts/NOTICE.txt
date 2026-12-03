@@ -1,0 +1,8 @@
+AVSubscribeWatermark.otf is a glyph subset of Noto Sans SC Bold, version 2.004.
+Copyright 2014-2021 Adobe (http://www.adobe.com/).
+Distributed under the SIL Open Font License 1.1; see OFL.txt.
+
+Upstream:
+https://github.com/notofonts/noto-cjk/blob/main/Sans/SubsetOTF/SC/NotoSansSC-Bold.otf
+
+The subset retains only the poster badge characters: 内嵌中文外挂0123456789KP.

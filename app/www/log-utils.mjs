@@ -1,16 +1,26 @@
+export function logSeparatorPhase(entry) {
+  // Only inspect the heading; filenames and scope labels may contain “开始” or “结束”.
+  return String(entry?.message || "").split(" · ", 1)[0].endsWith("开始") ? "start" : "end";
+}
+
 function isSeparator(entry, roundId, phase) {
   return entry?.event === "run_separator"
     && entry.round_id === roundId
-    && (entry.message || "").includes(phase === "start" ? "开始" : "结束");
+    && logSeparatorPhase(entry) === phase;
 }
 
-export function filterLogEntries(entries, matches = null) {
-  const matchingLogs = new Set(entries.filter((entry) =>
-    entry.event !== "run_separator" && (!matches || matches(entry))));
-  const rounds = new Set([...matchingLogs].map((entry) => entry.round_id).filter(Boolean));
-  return entries.filter((entry) => entry.event === "run_separator"
-    ? (entry.round_id ? rounds.has(entry.round_id) : !matches)
-    : matchingLogs.has(entry));
+export function filterLogEntries(entries, matchesKeyword = null, matchesCategory = null) {
+  const keywordMatches = matchesKeyword ? new Set(entries.filter(matchesKeyword)) : null;
+  const rounds = new Set();
+  for (const entry of keywordMatches || []) {
+    if (entry.event !== "run_separator" && entry.round_id) rounds.add(entry.round_id);
+  }
+  return entries.filter((entry) => {
+    if (entry.event === "run_separator") {
+      return !keywordMatches || keywordMatches.has(entry) || rounds.has(entry.round_id);
+    }
+    return (!keywordMatches || keywordMatches.has(entry)) && (!matchesCategory || matchesCategory(entry));
+  });
 }
 
 export function matchesKeywords(values, query) {
@@ -40,7 +50,7 @@ export function selectLogRound(entries, separatorId, roundId) {
     return entries.filter((entry) => entry.round_id === roundId);
   }
 
-  const selectedPhase = (entries[selected].message || "").includes("开始") ? "start" : "end";
+  const selectedPhase = logSeparatorPhase(entries[selected]);
   let start = selected;
   if (selectedPhase === "start") {
     while (start > 0 && isSeparator(entries[start - 1], roundId, "start")) start -= 1;

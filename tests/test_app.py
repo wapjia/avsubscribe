@@ -659,12 +659,79 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        self.test_root = root
         self.enterContext(patch.object(app, "DATA_ROOT", root))
         self.enterContext(patch.object(app, "LOCAL_VIDEO_DATABASE", root / "local-videos.sqlite3"))
         self.enterContext(patch.object(app, "LOG_DATABASE_FILE", root / "activity-log.sqlite3"))
         for name in ("SETTINGS_FILE", "SUBSCRIPTIONS_FILE", "RECORDS_FILE", "STATUS_FILE", "SCHEDULE_FILE", "BACKFILL_STATUS_FILE", "BACKFILL_STATUS_LOCK_FILE", "LOG_FILE", "LOG_LOCK_FILE", "REQUEST_FILE", "LOCK_FILE", "DISABLED_FILE", "MTEAM_LIMIT_FILE", "CHECK_STOP_FILE", "MTEAM_REQUEST_STATE_FILE", "MTEAM_REQUEST_LOCK_FILE"):
             self.enterContext(patch.object(app, name, root / (name.lower() + ".json")))
         self.enterContext(patch.object(app, "mteam_detail", return_value={"performer": "三上悠亚 Actress"}))
+        self.ensure_subscription_dir_impl = app.ensure_subscription_download_dir
+        self.ensure_subscription_dir = self.enterContext(patch.object(app, "ensure_subscription_download_dir"))
+
+    def test_subscription_create_and_edit_ensure_download_directories_exist(self):
+        actual_directory = self.test_root / "actual" / "subscription"
+        self.ensure_subscription_dir_impl(str(actual_directory))
+        self.assertTrue(actual_directory.is_dir())
+
+        created_directory = self.test_root / "new" / "subscription"
+
+        def create_directory(_configured_path):
+            created_directory.mkdir(parents=True, exist_ok=True)
+            return created_directory
+
+        self.ensure_subscription_dir.side_effect = create_directory
+        subscription = app.create_subscription({
+            "performer": "演员甲", "download_dir": "/vol1/video/new",
+        })
+        self.assertTrue(created_directory.is_dir())
+        self.ensure_subscription_dir.assert_called_once_with("/vol1/video/new")
+
+        self.ensure_subscription_dir.reset_mock()
+        edited_directory = self.test_root / "edited" / "subscription"
+
+        def create_edited_directory(_configured_path):
+            edited_directory.mkdir(parents=True, exist_ok=True)
+            return edited_directory
+
+        self.ensure_subscription_dir.side_effect = create_edited_directory
+        app.update_subscription(subscription["id"], {"download_dir": "/vol1/video/edited"})
+        self.assertTrue(edited_directory.is_dir())
+        self.ensure_subscription_dir.assert_called_once_with("/vol1/video/edited")
+
+    def test_subscription_is_not_saved_when_download_directory_cannot_be_created(self):
+        self.ensure_subscription_dir.side_effect = app.AppError("无法创建订阅下载目录。")
+        with self.assertRaisesRegex(app.AppError, "无法创建订阅下载目录"):
+            app.create_subscription({"performer": "演员甲", "download_dir": "/vol1/video/fail"})
+        self.assertEqual(app.list_subscriptions(), [])
+
+    def test_uncensored_keyword_settings_default_validate_deduplicate_and_persist(self):
+        self.assertEqual(app.get_settings()["uncensored_keywords"], ["LTX"])
+        self.assertEqual(app.public_settings()["uncensored_keywords"], ["LTX"])
+        saved = app.save_settings({"uncensored_keywords": [" Jasna   LTX ", "LTX", "jasna ltx"]})
+        self.assertEqual(saved["uncensored_keywords"], ["Jasna LTX", "LTX"])
+        self.assertEqual(app.get_settings()["uncensored_keywords"], ["Jasna LTX", "LTX"])
+        for invalid in ([], ["", "  "], ["x" * 201], ["a"] * 31, "LTX"):
+            with self.subTest(invalid=invalid), self.assertRaises(app.AppError):
+                app.save_settings({"uncensored_keywords": invalid})
+
+    def test_subscription_search_terms_remove_legacy_ltx_suffix_and_default_to_performer(self):
+        created = app.validate_subscription({
+            "performer": "演员甲", "search_keywords": ["演员甲 LTX", "艺名 ltx", "影视 4K"],
+            "download_dir": "/vol1/video",
+        })
+        self.assertEqual(created["search_keywords"], ["演员甲", "艺名", "影视 4K"])
+        self.assertTrue(created["uncensored_only"])
+        defaulted = app.validate_subscription({"performer": "演员乙", "download_dir": "/vol1/video2"})
+        self.assertEqual(defaulted["search_keywords"], ["演员乙"])
+        self.assertTrue(defaulted["uncensored_only"])
+        self.assertEqual(app.subscription_search_keywords({
+            "performer": "演员丙", "search_keywords": ["演员丙 ltx", "艺名 LTX"],
+        }), ["演员丙", "艺名"])
+        disabled = app.validate_subscription({
+            "performer": "演员丁", "download_dir": "/vol1/video3", "uncensored_only": False,
+        })
+        self.assertFalse(disabled["uncensored_only"])
 
     def test_settings_mask_token_and_preserve_secrets_when_saving_other_fields(self):
         app.save_settings({"mteam_token": "private", "downloader": {"type": "qbittorrent", "url": "http://nas:8080", "username": "admin", "password": "secret"}, "poll_interval_minutes": 60, "auto_scan": True})
@@ -681,6 +748,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.assertFalse(public["cleanup_orphan_sidecars"])
         self.assertTrue(public["poster_language_watermark"])
         self.assertTrue(public["poster_resolution_watermark"])
+        self.assertTrue(public["poster_year_watermark"])
         self.assertFalse(public["debug_mode"])
         self.assertEqual(public["log_retention_days"], 15)
         self.assertEqual(public["mteam_request_interval_seconds"], 5)
@@ -693,15 +761,98 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         app.save_settings({"clear_mteam_token": True})
         self.assertFalse(app.public_settings()["mteam_token_configured"])
 
+    def test_actress_pages_find_unloaded_names_and_return_complete_alias_groups(self):
+        with closing(app.connect_video_database()) as connection, connection:
+            connection.executemany(
+                "INSERT INTO actresses(source_name,chinese_name,canonical_name,first_seen,last_seen) VALUES (?,?,?,1,1)",
+                [("梨花", "淡梨", ""), ("別名さくら", "旧译", "桜"), ("桜", "樱花", ""),
+                 ("A_2", "", ""), ("Ａ_2", "", ""), ("北海道", "", "")],
+            )
+        with patch.dict(os.environ, {"PATH_INFO": "/api/actresses", "REQUEST_METHOD": "GET", "QUERY_STRING": "limit=2"}), \
+             patch.object(app, "emit_json") as emit:
+            app.handle_request()
+        status, first = emit.call_args.args
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(first["total"], 5)
+        self.assertEqual(first["matched"], 5)
+        self.assertEqual([group["name"] for group in first["items"]], ["A_2", "Ａ_2"])
+        second = app.actress_page(limit=2, after=first["next_cursor"])
+        self.assertEqual([group["name"] for group in second["items"]], ["北海道", "桜"])
+        third = app.actress_page(limit=2, after=second["next_cursor"])
+        self.assertEqual([group["name"] for group in third["items"]], ["梨花"])
+        self.assertIsNone(third["next_cursor"])
+        for keyword in ("さくら", "樱", "桜", "旧译 樱花"):
+            with self.subTest(keyword=keyword):
+                match = app.actress_page(keyword, limit=1)
+                self.assertEqual(match["matched"], 1)
+                self.assertEqual(match["total"], 5)
+                self.assertIsNone(match["next_cursor"])
+                self.assertEqual({row["source_name"] for row in match["items"][0]["members"]}, {"桜", "別名さくら"})
+        self.assertEqual(app.actress_page("ａ_２")["matched"], 2)
+        self.assertEqual(app.actress_page("%")["matched"], 0)
+        self.assertEqual(len(app.actress_name_options()), 6)
+        self.assertNotIn("profile", app.actress_name_options()[0])
+        for params in ({"limit": "abc"}, {"limit": 101}, {"after": "[]"}):
+            with self.subTest(params=params), self.assertRaisesRegex(app.AppError, "分页参数无效"):
+                app.actress_page(**params)
+
     def test_poster_watermark_settings_default_on_and_can_be_toggled_independently(self):
         self.assertTrue(app.get_settings()["poster_language_watermark"])
         self.assertTrue(app.get_settings()["poster_resolution_watermark"])
+        self.assertTrue(app.get_settings()["poster_year_watermark"])
+        self.assertEqual(app.get_settings()["poster_watermark_position"], "top_left")
+        self.assertEqual(app.get_settings()["poster_language_watermark_position"], "top_left")
+        saved_positions = app.save_settings({
+            "poster_language_watermark_position": "top_right",
+            "poster_resolution_watermark_position": "bottom_left",
+            "poster_year_watermark_position": "bottom_right",
+        })
+        self.assertEqual(saved_positions["poster_language_watermark_position"], "top_right")
+        self.assertEqual(saved_positions["poster_resolution_watermark_position"], "bottom_left")
+        self.assertEqual(saved_positions["poster_year_watermark_position"], "bottom_right")
         saved = app.save_settings({"poster_language_watermark": False})
         self.assertFalse(saved["poster_language_watermark"])
         self.assertTrue(saved["poster_resolution_watermark"])
+        self.assertTrue(saved["poster_year_watermark"])
         self.assertFalse(app.get_settings()["poster_language_watermark"])
         saved = app.save_settings({"poster_resolution_watermark": False})
         self.assertFalse(saved["poster_resolution_watermark"])
+        self.assertTrue(saved["poster_year_watermark"])
+        saved = app.save_settings({"poster_year_watermark": False})
+        self.assertFalse(saved["poster_year_watermark"])
+        self.assertEqual(app.save_settings({"poster_watermark_position": "bottom_right"})["poster_watermark_position"], "bottom_right")
+        with self.assertRaisesRegex(app.AppError, "水印位置无效"):
+            app.save_settings({"poster_year_watermark_position": "center"})
+
+    def test_legacy_watermark_position_migrates_to_all_categories(self):
+        app.write_json(app.SETTINGS_FILE, {"poster_watermark_position": "bottom_right"})
+        settings = app.get_settings()
+        self.assertEqual(settings["poster_language_watermark_position"], "bottom_right")
+        self.assertEqual(settings["poster_resolution_watermark_position"], "bottom_right")
+        self.assertEqual(settings["poster_year_watermark_position"], "bottom_right")
+
+    def test_changing_poster_watermark_settings_invalidates_cached_posters(self):
+        app.save_settings({})
+        with closing(app.connect_video_database()) as connection:
+            with connection:
+                connection.execute(
+                    """INSERT INTO local_video_covers(
+                           directory, code, source_id, source_url, filename, poster_filename, poster_crop_version
+                       ) VALUES ('/media/ABC-123', 'ABC-123', '1', 'https://example.com/cover',
+                                 'fansrt.jpg', 'poster.jpg', 12)"""
+                )
+        app.save_settings({"poster_year_watermark": False})
+        with closing(app.connect_video_database()) as connection:
+            version = connection.execute(
+                "SELECT poster_crop_version FROM local_video_covers WHERE code='ABC-123'"
+            ).fetchone()[0]
+        self.assertEqual(version, 0)
+
+    def test_freeleech_setting_is_optional_and_survives_other_settings_updates(self):
+        self.assertFalse(app.public_settings()["freeleech_only"])
+        self.assertTrue(app.save_settings({"freeleech_only": True})["freeleech_only"])
+        self.assertTrue(app.save_settings({"debug_mode": True})["freeleech_only"])
+        self.assertFalse(app.save_settings({"freeleech_only": False})["freeleech_only"])
 
     def test_log_retention_setting_is_validated_and_persisted(self):
         self.assertEqual(app.get_settings()["log_retention_days"], 15)
@@ -851,7 +1002,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         two = app.create_subscription({"performer": "三上悠亚", "keywords": "1080p", "download_dir": "/vol1/video/b"})
         records = {one["id"]: {"SSNI-618": {"code": "SSNI-618"}}, two["id"]: {"SSNI-618": {"code": "SSNI-618"}}}
         self.assertNotEqual(one["id"], two["id"])
-        self.assertEqual(one["search_keywords"], ["三上悠亚 ltx"])
+        self.assertEqual(one["search_keywords"], ["三上悠亚"])
         self.assertEqual(two["search_keywords"], ["三上悠亚 1080p"])
         self.assertEqual(one["blacklist"], ["SSNI-939", "FC2-PPV-1234567"])
         self.assertEqual(len(records), 2)
@@ -862,25 +1013,25 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         with self.assertRaisesRegex(app.AppError, "黑名单番号格式无效"):
             app.create_subscription({"performer": "Test", "blacklist": ["not-a-code"], "download_dir": "/video"})
 
-    def test_subscription_accepts_multiple_exact_search_keywords_and_defaults_to_ltx(self):
+    def test_subscription_accepts_multiple_exact_search_keywords_without_legacy_ltx_suffix(self):
         subscription = app.create_subscription({
             "performer": "新有菜", "search_keywords": ["新有菜 ltx", "桥本有菜 ltx", "新有菜 ltx"],
             "download_dir": "/vol1/video/aliases",
         })
-        self.assertEqual(subscription["search_keywords"], ["新有菜 ltx", "桥本有菜 ltx"])
+        self.assertEqual(subscription["search_keywords"], ["新有菜", "桥本有菜"])
         defaulted = app.validate_subscription({"performer": "三上悠亚", "download_dir": "/vol1/video/default"})
-        self.assertEqual(defaulted["search_keywords"], ["三上悠亚 ltx"])
+        self.assertEqual(defaulted["search_keywords"], ["三上悠亚"])
         self.assertEqual(app.subscription_search_keywords({
             "performer": "新有菜", "search_keywords": ["新有菜 ltx", "桥本有菜 ltx"],
-        }), ["新有菜 ltx", "桥本有菜 ltx"])
+        }), ["新有菜", "桥本有菜"])
 
     def test_multiple_search_keywords_run_separately_and_deduplicate_mteam_ids(self):
         first = {"id": "100", "code": "ABC-001", "title": "ABC-001 A"}
         duplicate = {"id": "100", "code": "ABC-001", "title": "ABC-001 A"}
         second = {"id": "200", "code": "ABC-002", "title": "ABC-002 B"}
         with patch.object(app, "mteam_search", side_effect=[[first], [duplicate, second]]) as search:
-            results = app.search_subscription_releases(["新有菜 ltx", "桥本有菜 ltx"], "token", "新有菜")
-        self.assertEqual([call.args[0] for call in search.call_args_list], ["新有菜 ltx", "桥本有菜 ltx"])
+            results = app.search_subscription_releases(["新有菜", "桥本有菜"], "token", "新有菜")
+        self.assertEqual([call.args[0] for call in search.call_args_list], ["新有菜", "桥本有菜"])
         self.assertEqual([item["id"] for item in results], ["100", "200"])
 
     def test_subscription_edit_and_delete_preserve_other_subscription(self):
@@ -890,6 +1041,19 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.assertEqual(updated["performer"], "One Updated")
         app.delete_subscription(one["id"])
         self.assertEqual([item["id"] for item in app.list_subscriptions()], [two["id"]])
+
+    def test_subscription_sidebar_order_is_persisted_without_reordering_check_order(self):
+        one = app.create_subscription({"performer": "One", "download_dir": "/video/one"})
+        two = app.create_subscription({"performer": "Two", "download_dir": "/video/two"})
+        three = app.create_subscription({"performer": "Three", "download_dir": "/video/three"})
+        saved = app.save_subscription_order({"order": [three["id"], one["id"], two["id"]]})
+        self.assertEqual([item["id"] for item in saved], [three["id"], one["id"], two["id"]])
+        self.assertEqual([item["id"] for item in app.subscriptions_with_video_counts()],
+                         [three["id"], one["id"], two["id"]])
+        self.assertEqual([item["id"] for item in app.list_subscriptions()],
+                         [one["id"], two["id"], three["id"]])
+        with self.assertRaisesRegex(app.AppError, "排序数据无效"):
+            app.save_subscription_order({"order": [one["id"], one["id"], three["id"]]})
 
     def test_subscription_edit_preserves_blacklist_when_field_is_omitted(self):
         one = app.create_subscription({"performer": "One", "blacklist": ["IPX-811"], "download_dir": "/video/one"})
@@ -903,6 +1067,19 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         updated = app.update_subscription(subscription["id"], {"performer": "Updated"})
         self.assertFalse(updated["exclude_non_chinese"])
         self.assertFalse(app.list_subscriptions()[0]["exclude_non_chinese"])
+
+    def test_subscription_scrape_only_defaults_off_and_is_saved_per_subscription(self):
+        regular = app.create_subscription({"performer": "One", "download_dir": "/video/one"})
+        scrape_only = app.create_subscription({
+            "performer": "Two", "download_dir": "/video/two", "skip_new_downloads": True,
+        })
+        self.assertFalse(regular["skip_new_downloads"])
+        updated = app.update_subscription(scrape_only["id"], {"performer": "Two Updated"})
+        self.assertTrue(updated["skip_new_downloads"])
+        listed = {item["id"]: item for item in app.subscriptions_with_video_counts()}
+        self.assertTrue(listed[scrape_only["id"]]["skip_new_downloads"])
+        updated = app.update_subscription(scrape_only["id"], {"skip_new_downloads": False})
+        self.assertFalse(updated["skip_new_downloads"])
 
     def test_queue_scan_can_target_one_subscription(self):
         one = app.create_subscription({"performer": "One", "download_dir": "/video/one"})
@@ -1060,6 +1237,53 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         with closing(sqlite3.connect(app.LOCAL_VIDEO_DATABASE)) as database:
             self.assertEqual(database.execute("SELECT COUNT(*) FROM local_videos").fetchone()[0], 0)
             self.assertEqual(database.execute("SELECT COUNT(*) FROM local_video_files").fetchone()[0], 0)
+
+    def test_manual_mteam_id_binding_is_scoped_to_one_unbound_video_and_saved_to_index(self):
+        root = Path(app.DATA_ROOT) / "manual-bind"
+        subscription_dir = root / "subscription"
+        subscription_dir.mkdir(parents=True)
+        video = subscription_dir / "IPX-123.mp4"
+        video.write_bytes(b"video")
+        subscription = {"id": "manual-bind", "performer": "Actress", "download_dir": str(subscription_dir)}
+        app.write_json(app.SUBSCRIPTIONS_FILE, [subscription])
+        videos = {"IPX-123": [{
+            "path": str(video), "title": video.name, "rank": [1, 1, 1],
+            "metadata": {"subtitle_available": True},
+        }]}
+        with patch.object(app, "scan_local_releases", return_value=videos):
+            result = app.bind_subscription_video_mteam_id(
+                subscription["id"], "ipx 123", str(video), "1291234",
+            )
+        self.assertEqual(result["mteam_id"], "1291234")
+        records = app.read_json(app.RECORDS_FILE, {})
+        bound = records[subscription["id"]]["IPX-123"]["local_files"][str(video)]
+        self.assertEqual((bound["id"], bound["id_source"]), ("1291234", "manual"))
+        with closing(app.connect_video_database()) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT mteam_id FROM local_video_files WHERE subscription_id=? AND code=? AND path=?",
+                    (subscription["id"], "IPX-123", str(video)),
+                ).fetchone()[0],
+                "1291234",
+            )
+        with patch.object(app, "scan_local_releases", return_value=videos), self.assertRaisesRegex(app.AppError, "已绑定"):
+            app.bind_subscription_video_mteam_id(subscription["id"], "IPX-123", str(video), "1299999")
+        with self.assertRaisesRegex(app.AppError, "至少 5 位数字"):
+            app.bind_subscription_video_mteam_id(subscription["id"], "IPX-123", str(video), "bad-id")
+
+    def test_manual_mteam_binding_rejects_files_outside_subscription(self):
+        root = Path(app.DATA_ROOT) / "manual-bind-scope"
+        subscription_dir = root / "subscription"
+        other_dir = root / "other"
+        subscription_dir.mkdir(parents=True)
+        other_dir.mkdir()
+        video = other_dir / "IPX-123.mp4"
+        video.touch()
+        app.write_json(app.SUBSCRIPTIONS_FILE, [
+            {"id": "manual-bind", "performer": "Actress", "download_dir": str(subscription_dir)},
+        ])
+        with self.assertRaisesRegex(app.AppError, "不在当前订阅目录内"):
+            app.bind_subscription_video_mteam_id("manual-bind", "IPX-123", str(video), "1291234")
 
     def test_backfill_mteam_id_requires_matching_mteam_tracker_and_exact_file_path(self):
         root = Path(app.DATA_ROOT) / "backfill"
@@ -1524,13 +1748,14 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
             def __init__(self, config):
                 self.config = config
 
-            def list_tasks(self, hashes=None):
+            def list_tasks(self, *, category, status_filter):
                 return {
                     "livehash": {"name": "SSNI-618 4K", "progress": .42, "state": "downloading", "tags": "其他, AV订阅-馒头"},
                     "otherhash": {"name": "Other active torrent", "progress": .25, "state": "stalledDL", "tags": "AV订阅-馒头"},
                     "numberedhash": {"name": "IPX-811 1080p x264", "progress": .25, "state": "stalledDL", "tags": "AV订阅-馒头"},
                     "queuedhash": {"name": "IPX-812 1080p x264", "progress": 0, "state": "queuedDL", "tags": "AV订阅-馒头"},
                     "donehash": {"name": "IPX-814", "progress": 1, "complete": True, "state": "uploading", "tags": "AV订阅-馒头"},
+                    "errorhash": {"name": "IPX-816", "state": "missingFiles", "failed": True, "tags": "AV订阅-馒头"},
                     "untaggedhash": {"name": "IPX-813", "progress": .25, "state": "downloading"},
                     "similartaghash": {"name": "IPX-815", "progress": .25, "state": "downloading", "tags": "旧AV订阅-馒头, AV订阅-馒头备份"},
                     "sportshash": {"name": "2026 T20I Australia V England 1080p KAYO WEBRiP 50FPS H265 AAC-THECiG.mkv", "state": "downloading"},
@@ -1546,6 +1771,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.assertEqual((unknown_subscription["subscription"], unknown_subscription["code"]), ("未关联订阅", "IPX-811"))
         queued = next(item for item in rows if item["hash"] == "queuedhash")
         self.assertEqual(queued["message"], "qBittorrent：等待下载")
+        self.assertNotIn("errorhash", [item["hash"] for item in rows])
         self.assertNotIn("otherhash", [item["hash"] for item in rows])
         self.assertNotIn("FAILED-001", [item["code"] for item in rows])
 
@@ -1562,7 +1788,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
             def __init__(self, config):
                 self.config = config
 
-            def list_tasks(self, hashes=None):
+            def list_tasks(self, *, category, status_filter):
                 return {"sharedhash": {"name": "SSNI-618 4K", "progress": .42, "state": "downloading", "tags": "AV订阅-馒头"}}
 
         with patch.object(app, "Downloader", LiveDownloader):
@@ -1579,16 +1805,23 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         }})
         task = {"name": "CAWD-987", "state": "queuedDL", "tags": app.QB_SUBSCRIPTION_TAG}
         tasks = [
-            {**task, "hash": "new", "save_path": "/remote/actress/CAWD-987/"},
+            {**task, "hash": "new", "save_path": "/remote/actress/CAWD-987/", "dlspeed": 1572864},
             {**task, "hash": "legacy", "save_path": "/remote/actress"},
             {**task, "hash": "ambiguous", "save_path": "/remote/shared/CAWD-987"},
             {**task, "hash": "unrelated", "save_path": "/remote/actress/OTHER-123"},
             {**task, "hash": "untagged", "save_path": "/remote/actress/CAWD-987", "tags": ""},
         ]
-        with patch.object(app.Downloader, "_qb_login"), patch.object(app.Downloader, "_json", return_value=(tasks, None)):
+        with patch.object(app.Downloader, "_qb_login"), patch.object(app.Downloader, "_json", return_value=(tasks, None)) as request:
             rows = {item["hash"]: item for item in app.get_activity()}
+        self.assertEqual(request.call_count, 1)
+        url = urllib.parse.urlsplit(request.call_args.args[0])
+        self.assertEqual(url.path, "/api/v2/torrents/info")
+        self.assertEqual(urllib.parse.parse_qs(url.query),
+                         {"category": [app.QB_SUBSCRIPTION_CATEGORY], "filter": ["downloading"]})
         for key in ("new", "legacy"):
             self.assertEqual((rows[key]["subscription_id"], rows[key]["subscription"]), (owner["id"], "彩月七緒"))
+        self.assertEqual(rows["new"]["download_speed"], 1572864)
+        self.assertEqual(rows["legacy"]["download_speed"], 0)
         for key in ("ambiguous", "unrelated"):
             self.assertEqual(rows[key]["subscription"], "未关联订阅")
         self.assertNotIn("untagged", rows)
@@ -1628,7 +1861,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
             def __init__(self, config):
                 pass
 
-            def list_tasks(self, hashes=None):
+            def list_tasks(self, *, category, status_filter):
                 raise app.AppError("连接失败")
 
         with patch.object(app, "Downloader", UnavailableDownloader):
@@ -1705,6 +1938,30 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         matches = app.get_logs(limit=200, keyword="needle rare", category="M-Team", subscription="Actress")
         self.assertEqual([item["message"] for item in matches], ["needle rare match"])
         self.assertEqual(app.get_logs(limit=200, keyword="ordinary", category="M-Team"), [])
+
+    def test_log_category_keeps_separators_in_filtered_pages_and_incremental_reads(self):
+        for event, message, subscription in [
+            ("run_separator", "本轮检查开始", "Actress"),
+            ("subscription_started", "开始检查", "Actress"),
+            ("run_separator", "本轮检查结束", "Actress"),
+            ("run_separator", "本轮修复开始 · IPZZ-079", "Actress"),
+            ("repair_completed", "IPZZ-079 修复完成", "Actress"),
+            ("run_separator", "本轮修复结束 · IPZZ-079", "Actress"),
+            ("run_separator", "另一条订阅的分割线", "Other"),
+        ]:
+            app.log_event(message, event=event, subscription=subscription)
+        filters = {"category": "修复", "subscription": "Actress"}
+        newest = app.get_logs(limit=3, **filters)
+        self.assertEqual([row["event"] for row in newest], ["run_separator", "repair_completed", "run_separator"])
+        older = app.get_logs(before_id=newest[0]["id"], **filters)
+        self.assertEqual([row["message"] for row in older], ["本轮检查开始", "本轮检查结束"])
+        self.assertEqual(app.get_logs(after_id=older[-1]["id"], **filters), newest)
+        self.assertEqual(app.get_logs(keyword="IPZZ 079", **filters), newest)
+        self.assertEqual(app.get_logs(keyword="没有匹配", **filters), [])
+        self.assertEqual(
+            [row["event"] for row in app.get_logs(category="字幕", subscription="Actress")],
+            ["run_separator"] * 4,
+        )
 
     def test_log_retention_prunes_by_age_instead_of_entry_count(self):
         now = app.datetime.datetime.now(app.datetime.timezone.utc)
@@ -1911,7 +2168,9 @@ class DownloaderTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.enterContext(patch.object(app, "DATA_ROOT", Path(temporary.name)))
+        root = Path(temporary.name)
+        self.enterContext(patch.object(app, "DATA_ROOT", root))
+        self.enterContext(patch.object(app, "LOCAL_VIDEO_DATABASE", root / "local-videos.sqlite3"))
 
     def test_qbittorrent_backfill_queries_torrent_files_properties_and_trackers(self):
         downloader = app.Downloader({"type": "qbittorrent", "url": "http://qb", "username": "user", "password": "pass"})
@@ -2016,6 +2275,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 return FakeResponse(b"Ok.")
             if "/torrents/info" in path:
@@ -2044,10 +2305,12 @@ class DownloaderTests(unittest.TestCase):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc; HttpOnly"})
             if path.endswith("/app/version"):
                 return FakeResponse(b"v4")
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 return FakeResponse(b"Ok.")
             if "/torrents/info" in path:
-                return FakeResponse(json.dumps([{"hash": info_hash, "name": "demo", "progress": 1, "state": "uploading", "save_path": "/video", "tags": "AV订阅-馒头"}]).encode())
+                return FakeResponse(json.dumps([{"hash": info_hash, "name": "demo", "progress": 1, "state": "uploading", "save_path": "/video", "tags": "AV订阅-馒头", "category": "AV订阅"}]).encode())
             if path.endswith("/torrents/delete"):
                 return FakeResponse(b"")
             raise AssertionError(path)
@@ -2064,9 +2327,132 @@ class DownloaderTests(unittest.TestCase):
         self.assertIn(b"savepath", add_request.data)
         self.assertIn(b"/video", add_request.data)
         self.assertIn('name="tags"\r\n\r\nAV订阅-馒头\r\n'.encode("utf-8"), add_request.data)
+        self.assertIn('name="category"\r\n\r\nAV订阅\r\n'.encode("utf-8"), add_request.data)
         delete_request = next(item for item in calls if item.full_url.endswith("/torrents/delete"))
         self.assertIn(b"deleteFiles=true", delete_request.data)
         self.assertEqual(sum(item.full_url.endswith("/auth/login") for item in calls), 1)
+
+    def test_qb_subscription_task_classification_migrates_only_owned_or_tagged_tasks_once(self):
+        subscription = {"id": "sub1", "performer": "Actress", "download_dir": "/video/Actress"}
+
+        class MigrationDownloader:
+            config = {"type": "qbittorrent", "username": "user"}
+            base = "http://nas:8080"
+
+            def __init__(self):
+                self.tasks = {
+                    "recorded": {"name": "IPX-001", "save_path": "/video/Actress/IPX-001", "tags": "other", "category": ""},
+                    "legacy": {"name": "IPX-002", "save_path": "/video/Actress", "tags": "", "category": ""},
+                    "tagged": {"name": "OTHER-003", "save_path": "/unrelated", "tags": "AV订阅-馒头", "category": ""},
+                    "unrelated": {"name": "OTHER-004", "save_path": "/unrelated", "tags": "", "category": "manual"},
+                }
+                self.category_checks = self.list_calls = 0
+                self.tag_calls, self.category_calls = [], []
+
+            def ensure_subscription_category(self):
+                self.category_checks += 1
+
+            def list_tasks(self):
+                self.list_calls += 1
+                return self.tasks
+
+            def add_task_tags(self, hashes, tags):
+                self.tag_calls.append((hashes, tags))
+
+            def set_task_category(self, hashes, category):
+                self.category_calls.append((hashes, category))
+
+        downloader = MigrationDownloader()
+        records = {"sub1": {"IPX-001": {"current": {"hash": "recorded"}}}}
+        with patch.object(app, "list_subscriptions", return_value=[subscription]):
+            result = app.migrate_qb_subscription_task_classification(downloader, records, [subscription])
+            repeated = app.migrate_qb_subscription_task_classification(downloader, records, [subscription])
+
+        self.assertEqual(result, {"already_migrated": False, "tasks": 3, "tagged": 2, "categorized": 3})
+        self.assertTrue(repeated["already_migrated"])
+        self.assertEqual(downloader.list_calls, 1)
+        self.assertEqual(downloader.tag_calls, [(["legacy", "recorded"], [app.QB_SUBSCRIPTION_TAG])])
+        self.assertEqual(downloader.category_calls, [(["legacy", "recorded", "tagged"], app.QB_SUBSCRIPTION_CATEGORY)])
+
+    def test_local_video_index_stores_torrent_hash_and_task_lookup_prefers_it(self):
+        video_path = str(Path(app.DATA_ROOT) / "IPX-001.mp4")
+        app.sync_video_database("sub1", [{
+            "code": "IPX-001", "rank": [1, 2, 1], "rank_source": "M-Team",
+            "rank_title": "IPX-001", "updated_at": "now",
+            "files": [{
+                "path": video_path, "name": "IPX-001.mp4", "size": 123, "mtime_ns": 456,
+                "mteam_id": "1234567", "torrent_hash": "a" * 40, "rank": [1, 2, 1],
+                "rank_source": "M-Team", "rank_title": "IPX-001", "subtitle": "", "cover_url": "",
+            }],
+        }], {"sub1"})
+        tasks = {
+            "a" * 40: {"name": "correct seed"},
+            "b" * 40: {"name": "different seed"},
+        }
+
+        class PathLookup:
+            def list_task_files(self, _info_hash):
+                raise AssertionError("hash-bound lookup must not fall back to file path matching")
+
+        self.assertEqual(app.local_video_torrent_hashes(video_path), ["a" * 40])
+        self.assertEqual(app.local_task_for_video(video_path, tasks, PathLookup()), [("a" * 40, tasks["a" * 40])])
+        self.assertEqual(app.local_task_for_video(video_path, {"b" * 40: tasks["b" * 40]}, PathLookup()), [])
+
+    def test_path_fallback_saves_hash_when_legacy_video_row_has_none(self):
+        video_path = str(Path(app.DATA_ROOT) / "Actress" / "IPX-003" / "IPX-003.mp4")
+        app.sync_video_database("sub1", [{
+            "code": "IPX-003", "rank": [1, 2, 1], "rank_source": "M-Team",
+            "rank_title": "IPX-003", "updated_at": "now",
+            "files": [{
+                "path": video_path, "name": "IPX-003.mp4", "size": 123, "mtime_ns": 456,
+                "rank": [1, 2, 1], "rank_source": "M-Team", "rank_title": "IPX-003",
+            }],
+        }], {"sub1"})
+        info_hash = "d" * 40
+
+        class PathLookup:
+            def list_task_files(self, _info_hash):
+                return [{"name": "IPX-003.mp4"}]
+
+        tasks = {info_hash: {
+            "name": "IPX-003", "save_path": str(Path(video_path).parent),
+            "content_path": "", "state": "uploading", "complete": True,
+        }}
+        self.assertEqual(app.local_video_torrent_hashes(video_path), [])
+        self.assertEqual(app.local_task_for_video(video_path, tasks, PathLookup()), [(info_hash, tasks[info_hash])])
+        self.assertEqual(app.local_video_torrent_hashes(video_path), [info_hash])
+
+    def test_existing_video_index_backfills_torrent_hash_from_per_file_records_once(self):
+        video_path = str(Path(app.DATA_ROOT) / "legacy.mp4")
+        connection = app.connect_video_database()
+        try:
+            with connection:
+                connection.execute(
+                    "INSERT INTO local_videos(subscription_id,code,rank_json,rank_source,rank_title,updated_at) VALUES(?,?,?,?,?,?)",
+                    ("sub1", "IPX-002", "[1,2,1]", "M-Team", "IPX-002", "now"),
+                )
+                connection.execute(
+                    """INSERT INTO local_video_files(subscription_id,code,path,name,size,mtime_ns,torrent_hash)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    ("sub1", "IPX-002", video_path, "legacy.mp4", 123, 456, ""),
+                )
+                connection.execute("PRAGMA user_version=2")
+        finally:
+            connection.close()
+        app.write_json(app.RECORDS_FILE, {
+            "sub1": {"IPX-002": {"local_files": {video_path: {"id": "1234567", "torrent_hash": "c" * 40}}}},
+        })
+
+        connection = app.connect_video_database()
+        try:
+            row = connection.execute(
+                "SELECT torrent_hash FROM local_video_files WHERE subscription_id=? AND code=? AND path=?",
+                ("sub1", "IPX-002", video_path),
+            ).fetchone()
+            self.assertEqual(row[0], "c" * 40)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+        finally:
+            connection.close()
 
     def test_qbittorrent_sid_is_shared_between_clients_and_isolated_by_credentials_and_url(self):
         config = {"url": "http://nas:8080", "username": "u", "password": "p"}
@@ -2163,6 +2549,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 return FakeResponse(b"Fails.")
             if "/torrents/info" in path:
@@ -2192,6 +2580,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 raise urllib.error.HTTPError(request.full_url, 409, "Conflict", Message(), io.BytesIO(b"Torrent already exists"))
             if "/torrents/info" in path:
@@ -2215,6 +2605,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 raise urllib.error.HTTPError(request.full_url, 409, "Conflict", Message(), io.BytesIO(b"Torrent already exists"))
             if "/torrents/info" in path:
@@ -2311,6 +2703,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 raise urllib.error.HTTPError(request.full_url, 409, "Conflict", Message(), io.BytesIO(b"save path is invalid"))
             if "/torrents/info" in path:
@@ -2330,6 +2724,8 @@ class DownloaderTests(unittest.TestCase):
             path = request.full_url.split("nas:8080", 1)[-1]
             if path.endswith("/auth/login"):
                 return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc; HttpOnly"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 result = {"added_torrent_ids": [info_hash], "failure_count": 0, "pending_count": 0, "success_count": 1}
                 return FakeResponse(json.dumps(result).encode())
@@ -2381,6 +2777,243 @@ class UpgradeTests(unittest.TestCase):
             self.enterContext(patch.object(app, name, __import__("pathlib").Path(self.directory.name) / (name.lower() + ".json")))
         self.enterContext(patch.object(app, "mteam_detail", return_value={"performer": "三上悠亚 Actress"}))
 
+    def test_uncensored_filter_uses_or_keywords_and_and_terms_across_summary_and_detail(self):
+        offers = [
+            {"id": "1", "code": "IPX-101", "small_descr": "Jasna 高清", "labels_new": ["AI破解"]},
+            {"id": "2", "code": "IPX-102", "small_descr": "LTX 模型破解", "labels_new": ["AI破解"]},
+            {"id": "3", "code": "IPX-103", "small_descr": "Jasna", "labels_new": ["AI破解"]},
+            {"id": "4", "code": "IPX-104", "small_descr": "LTX", "labels_new": ["中字"]},
+            {"id": "5", "code": "IPX-105", "small_descr": "普通内容", "labels_new": ["AI破解"]},
+        ]
+        def detail(identifier, *_):
+            return {
+                "1": {"descr": "采用 LTX 处理"},
+                "3": {"descr": "通过 Jasna + LTX 模型"},
+                "5": {"descr": "没有相关标识"},
+            }[identifier]
+        with patch.object(app, "mteam_detail", side_effect=detail) as request:
+            matched = app.filter_uncensored_release_candidates(
+                offers, ["Jasna LTX", "LTX 模型"], "token",
+            )
+        self.assertEqual([item["id"] for item in matched], ["1", "2", "3"])
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["1", "3", "5"])
+        self.assertIn("_mteam_detail", matched[0])
+
+    def test_uncensored_filter_rejects_detail_failure_and_requires_ai_label(self):
+        offers = [
+            {"id": "1", "code": "IPX-201", "small_descr": "", "labels_new": ["AI破解"]},
+            {"id": "2", "code": "IPX-202", "small_descr": "LTX", "labels_new": ["中字"]},
+        ]
+        with patch.object(app, "mteam_detail", side_effect=app.AppError("detail unavailable")) as request:
+            matched = app.filter_uncensored_release_candidates(offers, ["LTX"], "token")
+        self.assertEqual(matched, [])
+        request.assert_called_once_with("1", "token")
+
+    def test_subscription_search_requests_ai_crack_filter_for_each_keyword_when_enabled(self):
+        for flags, expected in (({}, True), ({"uncensored_only": True}, True), ({"uncensored_only": False}, False)):
+            with self.subTest(flags=flags), patch.object(app, "mteam_json", return_value={"data": []}) as request:
+                subscription = {
+                    "id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+                    "search_keywords": ["Current name", "Previous name"], **flags,
+                }
+                app.process_subscription(subscription, {}, {"mteam_token": "token"}, FakeDownloader(), [])
+                self.assertEqual([entry.args[0] for entry in request.call_args_list], ["/torrent/search"] * 2)
+                payloads = [entry.args[2] for entry in request.call_args_list]
+                self.assertEqual([payload["keyword"] for payload in payloads], subscription["search_keywords"])
+                for payload in payloads:
+                    if expected:
+                        self.assertEqual(payload["labelsNew"], ["AI破解"])
+                    else:
+                        self.assertNotIn("labelsNew", payload)
+
+    def test_uncensored_only_subscription_filters_before_selection_download_and_wash(self):
+        offers = [
+            {"id": "bad", "code": "IPX-301", "title": "IPX-301 4K x265", "rank": [2, 2, 2],
+             "metadata_complete": True, "labels_new": ["AI破解"], "small_descr": "not matching"},
+            {"id": "good", "code": "IPX-301", "title": "IPX-301 1080p 中文 x264", "rank": [1, 2, 1],
+             "metadata_complete": True, "labels_new": ["AI破解"], "small_descr": "LTX 模型破解"},
+        ]
+        subscription = {
+            "id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+            "wash_enabled": True, "exclude_non_chinese": False, "uncensored_only": True,
+        }
+        with patch.object(app, "mteam_search", return_value=offers), \
+             patch.object(app, "mteam_detail", return_value={"performer": "Actress", "descr": "unrelated"}) as detail, \
+             patch.object(app, "fetch_torrent", return_value=torrent_bytes()) as fetch, \
+             patch.object(app, "scan_local_releases", return_value={}):
+            downloader, records = FakeDownloader(), {}
+            app.process_subscription(subscription, records, {"mteam_token": "token"}, downloader, [])
+        self.assertEqual([call.args[0] for call in detail.call_args_list], ["bad", "good"])
+        fetch.assert_called_once_with("good", "token")
+        self.assertEqual(records["sub"]["IPX-301"]["current"]["id"], "good")
+
+    def test_disabling_uncensored_only_keeps_unmatched_search_candidates(self):
+        candidate = {
+            "id": "plain", "code": "IPX-302", "title": "IPX-302",
+            "rank": [1, 0, 1], "metadata_complete": True,
+            "labels_new": [], "small_descr": "plain release",
+        }
+        with patch.object(app, "mteam_search", return_value=[candidate]), \
+             patch.object(app, "mteam_detail", return_value={"performer": "Actress"}) as detail, \
+             patch.object(app, "fetch_torrent", return_value=torrent_bytes()) as fetch, \
+             patch.object(app, "scan_local_releases", return_value={}):
+            records, downloader = {}, FakeDownloader()
+            app.process_subscription({
+                "id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+                "exclude_non_chinese": False, "uncensored_only": False,
+            }, records, {"mteam_token": "token"}, downloader, [])
+        self.assertEqual([call.args[0] for call in detail.call_args_list], ["plain"])
+        fetch.assert_called_once_with("plain", "token")
+
+    def test_scrape_only_skips_subscription_search_and_updates_bound_local_metadata(self):
+        root = Path(self.directory.name) / "scrape-only"
+        root.mkdir()
+        video = root / "ABC-123 1080p x264.mp4"
+        video.touch()
+        unbound_video = root / "DEF-234 4K x265.mp4"
+        unbound_video.touch()
+        subscription = {
+            "id": "sub", "performer": "Actress", "download_dir": str(root),
+            "skip_new_downloads": True, "wash_enabled": True,
+        }
+        records = {"sub": {"ABC-123": {"code": "ABC-123", "local_files": {str(video): {"id": "10001"}}}}}
+        downloader, results = FakeDownloader(), []
+        with patch.object(app, "mteam_search") as search, \
+             patch.object(app, "mteam_detail", return_value={
+                 "performer": "Actress", "resolution": "1080p", "videoCodec": "x264",
+                 "hasChineseSubtitle": False, "smallDescr": "本地版本资料",
+             }) as detail, \
+             patch.object(app, "fetch_torrent") as fetch, \
+             patch.object(app, "_download_existing_local_subtitles") as subtitles, \
+             patch.object(app, "sync_subscription_covers") as artwork:
+            app.process_subscription(subscription, records, {"mteam_token": "token", "debug_mode": True}, downloader, results)
+        search.assert_not_called()
+        fetch.assert_not_called()
+        detail.assert_called_once_with("10001", "token")
+        self.assertEqual(subtitles.call_count, 2)
+        self.assertEqual(downloader.added, [])
+        self.assertEqual(downloader.removed, [])
+        self.assertTrue(video.is_file())
+        self.assertTrue(unbound_video.is_file())
+        self.assertEqual(set(records["sub"]), {"ABC-123", "DEF-234"})
+        self.assertEqual(records["sub"]["DEF-234"]["local_files"], {})
+        self.assertEqual(records["sub"]["ABC-123"]["local_files"][str(video)]["id"], "10001")
+        rows = artwork.call_args.args[1]
+        self.assertEqual(rows[0]["files"][0]["mteam_id"], "10001")
+        messages = [entry["message"] for entry in app.get_logs()]
+        self.assertTrue(any("跳过订阅搜索" in message for message in messages))
+        self.assertFalse(any("搜索诊断" in message for message in messages))
+
+    def test_freeleech_gates_selected_version_for_download_and_both_upgrade_paths(self):
+        subscription = {"id": "sub", "performer": "Actress", "search_keywords": ["Actress"],
+                        "download_dir": self.directory.name, "wash_enabled": True, "exclude_non_chinese": False,
+                        "uncensored_only": False}
+        base = {"category": "405", "team": "12", "resolution": "1080p", "videoCodec": "x264",
+                "hasChineseSubtitle": True}
+        paid = {**base, "id": "1283417", "name": "ABC-123 4K", "resolution": "4K",
+                "status": {"discount": "PERCENT_50", "discountEndTime": None, "mallSingleFree": None}}
+        free = {**base, "id": "855301", "name": "ABC-123 1080p",
+                "status": {"discount": "PERCENT_50", "discountEndTime": None, "mallSingleFree": {
+                    "status": "ONGOING", "startDate": "2026-11-26 10:26:55", "endDate": "2026-11-29 10:26:55",
+                }}}
+        checked_at = app.mteam_promotions.promotion_timestamp("2026-11-27 12:00:00")
+        for existing in ("new", "completed", "pending"):
+            for only_free, best, expected in ((True, paid, None), (True, free, "855301"), (False, paid, "1283417")):
+                with self.subTest(existing=existing, only_free=only_free, expected=expected):
+                    old = {"id": "12345", "rank": [1, 0, 1], "hash": "oldhash", "state": "completed"}
+                    current_item = {"code": "ABC-123", "current": old}
+                    pending = {"id": "12346", "rank": [1, 0, 1], "hash": "ongoing", "state": "upgrading"}
+                    if existing == "pending":
+                        current_item["pending"] = pending
+                    records = {"sub": {} if existing == "new" else {"ABC-123": current_item}}
+                    downloader, results = FakeDownloader(), []
+                    offers = [free, best] if best is paid else [free]
+                    with patch.object(app.time, "time", return_value=checked_at), \
+                         patch.object(app, "mteam_json", return_value={"data": offers}) as request, \
+                         patch.object(app, "fetch_torrent", return_value=torrent_bytes()) as fetch:
+                        app.mteam_detail.reset_mock()
+                        app.process_subscription(subscription, records, {"mteam_token": "token", "freeleech_only": only_free},
+                                                 downloader, results)
+                        self.assertEqual(app.mteam_detail.call_count, 1)
+                    request.assert_called_once()
+                    self.assertEqual(request.call_args.args[0], "/torrent/search")
+                    self.assertNotIn("discount", request.call_args.args[2])
+                    if expected:
+                        fetch.assert_called_once_with(expected, "token")
+                        self.assertEqual(len(downloader.added), 1)
+                        self.assertEqual(downloader.removed, [("ongoing", True)] if existing == "pending" else [])
+                    else:
+                        fetch.assert_not_called()
+                        self.assertEqual(downloader.added, [])
+                        self.assertEqual(downloader.removed, [])
+                        self.assertEqual(results[0]["state"], "skipped")
+                        self.assertIn("1283417", results[0]["message"])
+                        self.assertNotIn("retry_after", current_item)
+                        self.assertNotIn("last_error", current_item)
+                        if existing == "pending":
+                            self.assertIs(records["sub"]["ABC-123"]["pending"], pending)
+                        if existing == "completed":
+                            self.assertNotIn("pending", current_item)
+                        if existing == "new":
+                            self.assertFalse(records["sub"])
+
+    def test_freeleech_rechecks_same_id_if_snapshot_ages_expires_or_waits_for_rate_limit(self):
+        start = app.mteam_promotions.promotion_timestamp("2026-11-27 12:00:00")
+        now = start
+        monotonic = 100
+        keyword = "Original search ltx"
+        context = app.CheckContext()
+        raw = {"id": "855301", "name": "ABC-123 4K", "status": {
+            "discount": "FREE", "discountEndTime": "2026-11-27 12:00:20",
+        }}
+        candidate = {"id": raw["id"], "code": "ABC-123", "title": raw["name"], "rank": [2, 2, 1]}
+        subscription = {"performer": "Actress", "download_dir": self.directory.name}
+        for cause, selected_on_refresh in (("stale", True), ("expired", False), ("rate_limit", False)):
+            with self.subTest(cause=cause), \
+                 patch.object(app.MTEAM_POLL_CACHE, "execution", context, create=True), \
+                 patch.object(app.time, "time", side_effect=lambda: now), \
+                 patch.object(app.time, "monotonic", side_effect=lambda: monotonic):
+                now, monotonic = start, 100
+                initial = app.MTeamSearchPromotions(
+                    keyword, [raw, {"id": "1283417", "status": {"discount": "FREE"}}], uncensored_only=True,
+                )
+                gate = app.MTeamFreeleechGate([{**candidate, "_search_promotions": initial},
+                                              {"id": "1283417", "_search_promotions": initial}], "token")
+                replacement = {"id": "1283417", "status": {"discount": "FREE"}}
+                refreshed = [replacement]
+                if selected_on_refresh:
+                    refreshed.append({**raw, "status": {"discount": "FREE"}})
+                elif cause == "rate_limit":
+                    refreshed.append({**raw, "status": {"discount": "PERCENT_50"}})
+                downloader = FakeDownloader()
+
+                def fetch(*_):
+                    nonlocal now, monotonic
+                    if cause == "expired":
+                        now += 20
+                        monotonic += 20
+                    elif cause == "stale":
+                        monotonic += 61
+                    else:
+                        context.resume_after_wait()
+                    return torrent_bytes()
+
+                with patch.object(app, "mteam_json", return_value={"data": refreshed}) as request, \
+                     patch.object(app, "fetch_torrent", side_effect=fetch):
+                    if selected_on_refresh:
+                        app.submit_candidate(subscription, candidate, "token", downloader, None, freeleech_gate=gate)
+                        self.assertEqual(len(downloader.added), 1)
+                    else:
+                        reason = "找不到该种子" if cause == "expired" else "未确认该种子当前免费"
+                        with self.assertRaisesRegex(app.MTeamFreeleechDeferred, f"855301.*{reason}"):
+                            app.submit_candidate(subscription, candidate, "token", downloader, None, freeleech_gate=gate)
+                        self.assertFalse(downloader.added)
+                    gate.require({"id": "1283417"})
+                    request.assert_called_once()
+                    self.assertEqual(request.call_args.args[0], "/torrent/search")
+                    self.assertEqual(request.call_args.args[2]["keyword"], keyword)
+                    self.assertEqual(request.call_args.args[2]["labelsNew"], ["AI破解"])
+
     def test_subscription_check_collects_subtitles_with_no_search_results(self):
         root = Path(self.directory.name) / "export-local-subtitles"
         root.mkdir()
@@ -2415,14 +3048,14 @@ class UpgradeTests(unittest.TestCase):
         records = {}
         captured = []
         candidate = {"id": "1", "code": "SSNI-618", "title": "SSNI-618 1080p x265", "rank": [1, 0, 2], "seeders": 10, "created": "2026"}
-        with patch.object(app, "mteam_search", side_effect=lambda keyword, token: captured.append(keyword) or [candidate]), patch.object(app, "fetch_torrent", return_value=torrent_bytes()), patch.object(app, "scan_local_releases", return_value={}):
+        with patch.object(app, "mteam_search", side_effect=lambda keyword, token, **kwargs: captured.append(keyword) or [candidate]), patch.object(app, "fetch_torrent", return_value=torrent_bytes()), patch.object(app, "scan_local_releases", return_value={}):
             app.process_subscription(subscription, records, {"mteam_token": "token"}, downloader, [])
-        self.assertEqual(captured, ["三上悠亚 ltx"])
+        self.assertEqual(captured, ["三上悠亚"])
         self.assertEqual(records["sub"]["SSNI-618"]["current"]["state"], "downloading")
         self.assertEqual(records["sub"]["SSNI-618"]["mteam_metadata"]["id"], "1")
         self.assertEqual(downloader.added[0][2], "/video/SSNI-618")
 
-    def test_multi_directory_local_wash_is_opt_in_and_cleans_only_after_upgrade(self):
+    def test_multi_directory_local_wash_runs_before_online_upgrade_and_cleans_only_after_completion(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first_dir = root / "disk-one" / "三上悠亚"
@@ -2436,6 +3069,14 @@ class UpgradeTests(unittest.TestCase):
             unrelated_video = unrelated_dir / "IPX-811 4K 内嵌中文 x265.mkv"
             first_video.write_bytes(b"old 1")
             second_video.write_bytes(b"old 2")
+            first_video.with_suffix(".nfo").write_text(
+                "<movie><width>1920</width><height>1080</height><codec>x264</codec><subtitlelanguage>jpn</subtitlelanguage></movie>",
+                encoding="utf-8",
+            )
+            second_video.with_suffix(".nfo").write_text(
+                "<movie><width>1920</width><height>1080</height><codec>x265</codec><subtitlelanguage>chi</subtitlelanguage></movie>",
+                encoding="utf-8",
+            )
             unrelated_video.write_bytes(b"other performer")
             app.write_json(app.SUBSCRIPTIONS_FILE, [
                 {"id": "sub", "performer": "三上 悠亚", "download_dir": str(first_dir)},
@@ -2447,13 +3088,17 @@ class UpgradeTests(unittest.TestCase):
             records = {}
             downloader = FakeDownloader("newhash")
             with patch.object(app, "mteam_search", return_value=[candidate]), patch.object(app, "fetch_torrent", return_value=torrent_bytes()):
-                app.process_subscription(subscription, records, {"mteam_token": "token", "local_multi_disk_wash": True}, downloader, [])
+                app.process_subscription(subscription, records, {"mteam_token": "token", "local_multi_disk_wash": True, "debug_mode": True}, downloader, [])
             current = records["sub"]["IPX-811"]["current"]
-            self.assertCountEqual(current["local_paths"], [str(first_video), str(second_video)])
+            self.assertEqual(current["local_paths"], [str(second_video)])
             self.assertCountEqual(current["local_roots"], [str(first_dir), str(second_dir)])
             self.assertIn("pending", records["sub"]["IPX-811"])
-            self.assertTrue(first_video.exists())
+            self.assertFalse(first_video.exists())
             self.assertTrue(second_video.exists())
+            messages = [item["message"] for item in app.get_logs()]
+            local_phase = next(index for index, message in enumerate(messages) if "本地洗版阶段完成" in message)
+            online_comparison = next(index for index, message in enumerate(messages) if "正在核对候选版本" in message)
+            self.assertLess(local_phase, online_comparison)
 
             downloader.complete = True
             app.poll_downloader_records(downloader, records["sub"], [])
@@ -2542,7 +3187,7 @@ class UpgradeTests(unittest.TestCase):
         records = {"sub": {"SSIS-181": {"code": "SSIS-181", "current": {"id": "old", "rank": [2, 2, 2], "hash": "oldhash"}, "mteam_metadata": existing_metadata}}}
         with patch.object(app, "mteam_search", return_value=[candidate]) as search, patch.object(app, "scan_local_releases", return_value={}):
             app.process_subscription(subscription, records, {"mteam_token": "token"}, FakeDownloader(), [])
-        search.assert_called_once_with("Actress ltx", "token")
+        search.assert_called_once_with("Actress", "token", uncensored_only=True)
         self.assertIs(records["sub"]["SSIS-181"]["mteam_metadata"], existing_metadata)
 
     def test_shared_coappearance_number_compares_and_washes_across_subscription_directories(self):
@@ -2839,7 +3484,7 @@ class UpgradeTests(unittest.TestCase):
         with patch.object(app, "Downloader", return_value=FakeDownloader()), patch.object(app, "mteam_search", return_value=[]) as search, patch.object(app, "scan_local_releases", return_value={}):
             result = app.run_poll("manual", "two")
         self.assertEqual(result["state"], "completed")
-        search.assert_called_once_with("Two ltx", "token")
+        search.assert_called_once_with("Two", "token", uncensored_only=True)
 
     def test_poll_saves_submitted_task_hash_before_subscription_finishes(self):
         app.write_json(app.SETTINGS_FILE, {"mteam_token": "token", "downloader": {"url": "http://nas:8080"}})
@@ -2878,7 +3523,7 @@ class UpgradeTests(unittest.TestCase):
                 candidate = {"id": "10001", "code": "CAWD-987", "title": "CAWD-987", "rank": [1, 2, 1],
                              "metadata_complete": True}
 
-                def search(keyword, _token):
+                def search(keyword, _token, *, uncensored_only):
                     events.append(("search", keyword.split()[0]))
                     return [candidate]
 
@@ -2950,7 +3595,7 @@ class UpgradeTests(unittest.TestCase):
             status = app.run_poll("manual")
         self.assertEqual(status["state"], "completed")
         self.assertEqual(search.call_count, 3)
-        self.assertEqual([call.args[0] for call in search.call_args_list], ["One ltx", "Two ltx", "Two ltx"])
+        self.assertEqual([call.args[0] for call in search.call_args_list], ["One", "Two", "Two"])
         self.assertTrue(countdown_states)
         waiting_states = [item for item in countdown_states if item["state"] == "waiting_retry"]
         self.assertTrue(waiting_states)
@@ -2976,7 +3621,7 @@ class UpgradeTests(unittest.TestCase):
             status = app.run_poll("manual")
 
         self.assertEqual(status["state"], "completed")
-        self.assertEqual([call.args[0] for call in search.call_args_list], ["One ltx", "Two ltx", "Two ltx", "Two ltx"])
+        self.assertEqual([call.args[0] for call in search.call_args_list], ["One", "Two", "Two", "Two"])
         self.assertEqual(observed_limit_counts, {1, 2})
         self.assertEqual(len([item for item in app.get_logs() if item["event"] == "rate_limited"]), 2)
         self.assertFalse(app.MTEAM_LIMIT_FILE.exists())
@@ -3069,7 +3714,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(app.read_json(app.SCHEDULE_FILE, {})["last_run_at"], "")
             self.assertFalse(app.recover_interrupted_poll())
             resumed = app.run_poll("scheduled", resume=checkpoint)
-        self.assertEqual([call.args[0] for call in search.call_args_list], ["one ltx", "two ltx", "two ltx"])
+        self.assertEqual([call.args[0] for call in search.call_args_list], ["one", "two", "two"])
         self.assertEqual(resumed["run_id"], checkpoint["run_id"])
         self.assertEqual(resumed["state"], "completed")
         separators = [entry for entry in app.get_logs() if entry["event"] == "run_separator"]
@@ -3562,6 +4207,59 @@ class UpgradeTests(unittest.TestCase):
         with closing(sqlite3.connect(app.LOCAL_VIDEO_DATABASE)) as database:
             self.assertEqual(database.execute("SELECT mteam_id FROM local_video_files").fetchall(), [("1286124",)])
 
+    def test_local_wash_prefers_bound_version_after_qbittorrent_id_lookup(self):
+        for lookup in ("no_match", "error", "conflict"):
+            with self.subTest(lookup=lookup):
+                root = Path(self.directory.name) / lookup
+                root.mkdir()
+                bound = root / "DSOD-060 1080p x264.mp4"
+                unbound = root / "DSOD-060 4K 内嵌中文 x265.mp4"
+                for path in (bound, unbound):
+                    path.write_bytes(b"video")
+                sidecar = unbound.with_suffix(".nfo")
+                sidecar.write_text("<movie/>", encoding="utf-8")
+                subscription = {"id": "sub", "performer": "Actress", "download_dir": str(root)}
+                tasks = {"bound": bound, "unbound": unbound}
+                if lookup == "conflict":
+                    tasks["second"] = unbound
+                tracker = [{"url": "https://tracker.m-team.cc/announce"}]
+                metadata = {
+                    "bound": ({"comment": "1286124"}, tracker),
+                    "unbound": ({"comment": "1280579" if lookup == "conflict" else ""}, tracker),
+                    "second": ({"comment": "1283711"}, tracker),
+                }
+                downloader = FileMetadataDownloader(
+                    {key: {"name": path.name, "save_path": str(root), "content_path": str(path), "complete": True}
+                     for key, path in tasks.items()},
+                    {key: [{"name": path.name}] for key, path in tasks.items()},
+                    metadata,
+                )
+
+                def read_metadata(info_hash):
+                    if lookup == "error" and info_hash == "unbound":
+                        raise app.AppError("qBittorrent 暂时不可用")
+                    return metadata[info_hash]
+
+                detail = {"resolution": "1080p", "videoCodec": "x264", "labelsNew": [], "hasChineseSubtitle": False}
+                with patch.object(downloader, "task_mteam_metadata", side_effect=read_metadata), \
+                     patch.object(app, "mteam_search", return_value=[]), \
+                     patch.object(app, "mteam_detail", return_value=detail), \
+                     patch.object(app, "_download_existing_local_subtitles"):
+                    app.process_subscription(
+                        subscription, {}, {"mteam_token": "token", "local_multi_disk_wash": True}, downloader, [],
+                    )
+                self.assertTrue(bound.is_file())
+                if lookup == "no_match":
+                    self.assertFalse(unbound.exists())
+                    self.assertFalse(sidecar.exists())
+                    self.assertEqual(downloader.removed, [("unbound", True)])
+                    log = next(item for item in app.get_logs() if item["event"] == "local_wash_completed")
+                    self.assertIn("补绑后仍无逐文件 M-Team ID，优先保留已绑定版本", log["message"])
+                else:
+                    self.assertTrue(unbound.is_file())
+                    self.assertTrue(sidecar.is_file())
+                    self.assertEqual(downloader.removed, [])
+
     def test_check_auto_binds_single_file_without_wash_or_duplicate_download(self):
         root = Path(self.directory.name) / "auto-bind-single"
         root.mkdir()
@@ -3837,6 +4535,23 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(downloader.removed, [("oldhash", True)])
         self.assertFalse(lower.exists())
         self.assertTrue(better.exists())
+
+    def test_local_wash_keeps_downloader_task_pointing_to_retained_video(self):
+        root = Path(self.directory.name) / "bound-task-path"
+        root.mkdir()
+        retained = root / "DSOD-060 1080p x264.mp4"
+        duplicate = root / "DSOD-060 4K 内嵌中文 x265.mp4"
+        retained.write_bytes(b"retained video")
+        duplicate.write_bytes(b"duplicate video")
+        releases = app.scan_local_releases(str(root))
+        next(item for item in releases["DSOD-060"] if Path(item["path"]) == retained)["mteam_id"] = "1286124"
+        downloader = FakeDownloader()
+        tasks = {"storedhash": {"complete": True, "content_path": str(retained)}}
+        with patch.object(app, "local_video_torrent_hashes", return_value=["storedhash"]):
+            app.wash_local_duplicate_releases(str(root), releases, "Actress", downloader, tasks)
+        self.assertTrue(retained.is_file())
+        self.assertFalse(duplicate.exists())
+        self.assertEqual(downloader.removed, [])
 
     def test_local_duplicate_wash_keeps_files_when_downloader_task_is_shared(self):
         root = Path(self.directory.name) / "videos"

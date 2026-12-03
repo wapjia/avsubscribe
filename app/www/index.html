@@ -24,7 +24,7 @@
       <div class="sidebar-heading subscriptions-heading"><span>我的订阅</span><button id="add-subscription" class="small-icon-button" title="新建订阅" aria-label="新建订阅">＋</button></div>
       <nav id="subscription-menu" class="subscription-menu" aria-label="订阅列表"></nav>
       <div class="sidebar-bottom">
-        <div class="sidebar-status"><div class="sidebar-state"><span id="scheduler-state" class="state-indicator"><i></i><span>初始化中</span></span><span id="next-scan-time" class="next-scan-time"></span></div><button id="scan-now" class="icon-button" title="立即检查" aria-label="立即检查">↻</button></div>
+        <div class="sidebar-status"><div class="sidebar-state"><span id="scheduler-state" class="state-indicator"><i></i><span>初始化中</span></span><span id="next-scan-time" class="next-scan-time"></span></div><button id="open-task-queue" class="secondary task-queue-open" type="button" aria-haspopup="dialog" aria-controls="task-queue-dialog">任务队列</button><button id="scan-now" class="icon-button" title="立即检查" aria-label="立即检查">↻</button></div>
         <span id="repair-retry-countdown" class="repair-retry-countdown" hidden></span>
         <button class="nav-item settings-link" data-view="settings"><span class="nav-icon" aria-hidden="true">⚙</span><span>设置</span></button>
       </div>
@@ -41,24 +41,48 @@
           <button class="primary" type="submit">添加</button>
           <p id="actress-add-error" class="muted" role="alert" hidden></p>
         </form>
-        <form id="actress-merge-form" class="actress-merge-form">
-          <label for="actress-merge-source">原名<select id="actress-merge-source" required></select></label>
-          <label for="actress-merge-target">归并到<select id="actress-merge-target"></select></label>
-          <button class="secondary" type="submit">保存归并</button>
-          <span id="actress-merge-state" class="actress-save-state" role="status"></span>
-        </form>
+        <details id="actress-merge-panel" class="actress-merge-panel">
+          <summary>归并女优</summary>
+          <form id="actress-merge-form" class="actress-merge-form">
+            <label for="actress-merge-source">原名<select id="actress-merge-source" required></select></label>
+            <label for="actress-merge-target">归并到<select id="actress-merge-target"></select></label>
+            <button class="secondary" type="submit">保存归并</button>
+            <span id="actress-merge-state" class="actress-save-state" role="status"></span>
+          </form>
+        </details>
+        <div class="list-filters">
+          <div class="keyword-filter">
+            <input id="actress-keyword" type="text" placeholder="搜索原名或中文名" aria-label="按原名或中文名筛选女优" autocomplete="off" spellcheck="false">
+            <button id="clear-actress-keyword" class="icon-button keyword-clear" type="button" aria-label="清空女优搜索" title="清空女优搜索" hidden>×</button>
+          </div>
+        </div>
         <div class="table-wrap"><table><thead><tr><th>原名</th><th>中文名</th><th></th></tr></thead><tbody id="actress-body"><tr><td colspan="3" class="empty">正在读取女优列表…</td></tr></tbody></table></div>
+        <p id="actress-history-status" class="log-history-status" aria-live="polite"></p>
+        <button id="actress-page-retry" class="secondary" type="button" hidden>重试</button>
       </section>
 
       <section id="subscription-view" class="subscription-view" hidden>
-        <div class="page-heading"><div><p class="eyebrow">订阅</p><h2 id="selected-title">选择一个订阅</h2><p id="selected-description" class="muted"></p></div><div class="page-actions"><button id="selected-repair-data" class="secondary" type="button" title="修复当前订阅全部本地视频：先将已有影片归档到各自番号目录，再逐文件核对 M-Team ID、刷新 MediaInfo、补字幕，并在视频旁保存封面、海报和截图。&#10;无匹配种子时沿用已有逐文件 ID；缺 ID 或匹配冲突时跳过并记录日志。&#10;后台执行，限流后等待并继续；不新增种子、不洗版或删除视频。">修复数据</button><button id="selected-scan" class="secondary" type="button" title="立即检查当前女优订阅：同步下载器状态、扫描本地目录，并使用搜索关键字搜索 M-Team。&#10;按黑名单、番号去重及洗版设置决定是否提交新下载；核对 ID、刷新影片信息和补字幕请使用“修复数据”按钮。&#10;执行进度和结果可在下方日志查看；遇到限流时等待冷却后继续。">立即检查</button><button id="selected-edit" class="secondary" type="button">编辑</button><button id="selected-delete" class="danger-button" type="button">删除</button></div></div>
+        <div class="page-heading">
+          <div><p class="eyebrow">订阅</p><h2 id="selected-title">选择一个订阅</h2><p id="selected-description" class="muted"></p></div>
+          <button id="subscription-details-toggle" class="secondary section-disclosure subscription-details-toggle" type="button" aria-expanded="false" aria-controls="subscription-actions subscription-summary" hidden>展开详情</button>
+          <div id="subscription-actions" class="page-actions">
+            <button id="selected-repair-data" class="secondary" type="button" title="修复当前订阅全部本地视频：先将已有影片归档到各自番号目录，再逐文件核对 M-Team ID、刷新 MediaInfo、补字幕，并在视频旁保存封面、海报和截图。&#10;无匹配种子时沿用已有逐文件 ID；缺 ID 或匹配冲突时跳过并记录日志。&#10;后台执行，限流后等待并继续；不新增种子、不洗版或删除视频。">修复数据</button>
+            <button id="selected-scan" class="secondary" type="button" title="立即检查当前女优订阅：同步下载器状态、扫描本地目录，并使用搜索关键字搜索 M-Team。&#10;按黑名单、番号去重及洗版设置决定是否提交新下载；核对 ID、刷新影片信息和补字幕请使用“修复数据”按钮。&#10;执行进度和结果可在下方日志查看；遇到限流时等待冷却后继续。">立即检查</button>
+            <button id="selected-edit" class="secondary" type="button">编辑</button>
+            <button id="selected-delete" class="danger-button" type="button">删除</button>
+          </div>
+        </div>
         <div id="subscription-summary" class="subscription-summary"></div>
-        <section class="activity-section existing-section" aria-labelledby="existing-toggle">
+        <section class="activity-section existing-section" aria-labelledby="existing-title">
           <div class="section-head">
-            <button id="existing-toggle" class="existing-toggle" type="button" aria-expanded="true" aria-controls="existing-content">
-              <span class="existing-toggle-label"><span class="eyebrow">本地目录</span><span class="existing-title">已存在影片番号</span></span>
-            </button>
-            <span id="existing-count" class="count-label">0 个视频</span>
+            <div class="existing-heading">
+              <p class="eyebrow">本地目录</p>
+              <div class="existing-heading-line">
+                <h2 id="existing-title" class="existing-title">已存在影片番号</h2>
+                <span id="existing-count" class="count-label">0 个视频</span>
+              </div>
+            </div>
+            <button id="existing-toggle" class="secondary section-disclosure" type="button" aria-expanded="true" aria-controls="existing-content">收起列表</button>
           </div>
           <div id="existing-content" class="existing-content">
             <div class="list-filters">
@@ -92,10 +116,19 @@
       </div>
       </div>
       <div class="settings-group">
-        <div class="settings-group-heading"><h3>字幕汇总</h3><p>供 MDC-NG 的女优刮削流程读取本地中文字幕。</p></div>
-        <label class="settings-field-label" for="subtitle-collection-dir">飞牛本地目录</label>
-        <input id="subtitle-collection-dir" type="text" placeholder="例如 /vol2/1000/media/Subtitles，留空关闭" aria-describedby="subtitle-collection-note">
-        <p id="subtitle-collection-note" class="path-hint">每轮订阅检查后，将中文字幕等级且文件名带 .MT. 标记的字幕复制到此目录，供 MDC-NG 刮削女优影片时识别；按“番号.扩展名”命名，如 ABC-123.srt。源字幕保留，目录不存在时自动创建；同番号、同扩展名优先选修改时间较新的文件。</p>
+        <div class="settings-group-heading"><h3>检查计划</h3><p>管理自动检查频率和 M-Team 请求节奏。</p></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox"><span class="switch"></span><span>定时检查</span></label></div><div class="settings-row-description"><strong>自动检查订阅</strong><span>按设定间隔搜索新影片；新版本完成后会清理旧下载任务及其数据。</span></div><label class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label></div>
+        <div class="settings-row"><div class="settings-control"><label class="interval" for="mteam-request-interval">请求间隔<input id="mteam-request-interval" type="number" min="1" max="60" step="1">秒/次</label></div><div class="settings-row-description"><strong>M-Team API 速度</strong><span>每次请求之间的等待时间；数值越大，请求越慢。默认 5 秒。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label for="uncensored-keyword">无码破解识别关键字</label><div id="uncensored-keyword-tags" class="tag-input"><input id="uncensored-keyword" maxlength="200" autocomplete="off" placeholder="输入关键字，按回车或逗号添加"></div></div><div class="settings-row-description"><strong>用于开启“无码破解”筛选的订阅</strong><span>需同时带有 AI破解 标签。多条用逗号表示“或”；单条内用空格表示“与”，如 Jasna LTX。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="freeleech-only" type="checkbox"><span class="switch"></span><span>仅在免费期下载和洗版</span></label></div><div class="settings-row-description"><strong>适用于定时检查和立即检查</strong><span>选定的版本免计下载流量时才提交。暂未免费时留到下轮检查。</span></div></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-heading"><h3>本地维护与诊断</h3><p>控制本地文件整理和日志详细程度。</p></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="repair-use-api-cache" type="checkbox" checked><span class="switch"></span><span>修复数据时允许读取接口缓存</span></label></div><div class="settings-row-description"><strong>适用于整订阅和单文件修复</strong><span>默认开启。复用有效的 M-Team 详情和 DMM 资料，缺失或过期时重新请求。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="local-multi-disk-wash" type="checkbox"><span class="switch"></span><span>洗版本地重复番号</span></label></div><div class="settings-row-description"><strong>仅限同一女优的订阅目录</strong><span>比较目录内同番号影片；仅在分辨率或中文等级明确较低时删除本地文件，不跨女优目录洗版。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="cleanup-orphan-sidecars" type="checkbox"><span class="switch"></span><span>清理孤立配套文件</span></label></div><div class="settings-row-description"><strong>自动清理孤立配套文件和空目录</strong><span>检查时清理找不到对应视频的 NFO 和字幕，以及只剩图片或配套文件的子目录。原本就为空的子目录也会清理。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="debug-mode" type="checkbox"><span class="switch"></span><span>调试模式</span></label></div><div class="settings-row-description"><strong>记录检查详情和接口响应</strong><span>「接口响应」日志显示请求耗时，展开后可查看并复制脱敏后的 JSON。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="interval" for="log-retention-days">日志保存时间<input id="log-retention-days" type="number" min="1" max="365" step="1">天</label></div><div class="settings-row-description"><strong>自动清理过期日志</strong><span>默认保存 15 天；清理按时间执行，不限制日志总条数。</span></div></div>
       </div>
       <div class="settings-group">
         <div class="settings-group-heading"><h3>影片资料翻译</h3><p id="azure-key-state" class="field-state">未配置</p></div>
@@ -112,22 +145,78 @@
         <p id="azure-settings-note" class="path-hint">检查或修复时翻译标题、基本资料、系列和简介，并同步同名 NFO 的标题和简介。区域资源请填写 Azure 控制台显示的区域代码。</p>
       </div>
       <div class="settings-group">
-        <div class="settings-group-heading"><h3>检查计划</h3><p>管理自动检查频率和 M-Team 请求节奏。</p></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox"><span class="switch"></span><span>定时检查</span></label></div><div class="settings-row-description"><strong>自动检查订阅</strong><span>按设定间隔搜索新影片；新版本完成后会清理旧下载任务及其数据。</span></div><label class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label></div>
-        <div class="settings-row"><div class="settings-control"><label class="interval" for="mteam-request-interval">请求间隔<input id="mteam-request-interval" type="number" min="1" max="60" step="1">秒/次</label></div><div class="settings-row-description"><strong>M-Team API 速度</strong><span>每次请求之间的等待时间；数值越大，请求越慢。默认 5 秒。</span></div></div>
+        <div class="settings-group-heading"><h3>字幕汇总</h3><p>供 MDC-NG 的女优刮削流程读取本地中文字幕。</p></div>
+        <label class="settings-field-label" for="subtitle-collection-dir">飞牛本地目录</label>
+        <input id="subtitle-collection-dir" type="text" placeholder="例如 /vol2/1000/media/Subtitles，留空关闭" aria-describedby="subtitle-collection-note">
+        <p id="subtitle-collection-note" class="path-hint">每轮订阅检查后，将中文字幕等级且文件名带 .MT. 标记的字幕复制到此目录，供 MDC-NG 刮削女优影片时识别；按“番号.扩展名”命名，如 ABC-123.srt。源字幕保留，目录不存在时自动创建；同番号、同扩展名优先选修改时间较新的文件。</p>
       </div>
-      <div class="settings-group">
-        <div class="settings-group-heading"><h3>海报水印</h3><p>控制按本地视频信息合成到海报上的标签。</p></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="poster-language-watermark" type="checkbox" checked><span class="switch"></span><span>语言水印</span></label></div><div class="settings-row-description"><strong>显示中文类型标签</strong><span>在海报左上角显示“内嵌中文”或“外挂中文”。默认开启。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="poster-resolution-watermark" type="checkbox" checked><span class="switch"></span><span>分辨率水印</span></label></div><div class="settings-row-description"><strong>显示分辨率标签</strong><span>在海报左上角显示“4K”或“1080P”。默认开启。</span></div></div>
-      </div>
-      <div class="settings-group">
-        <div class="settings-group-heading"><h3>本地维护与诊断</h3><p>控制本地文件整理和日志详细程度。</p></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="local-multi-disk-wash" type="checkbox"><span class="switch"></span><span>洗版本地重复番号</span></label></div><div class="settings-row-description"><strong>仅限同一女优的订阅目录</strong><span>比较目录内同番号影片；仅在分辨率或中文等级明确较低时删除本地文件，不跨女优目录洗版。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="cleanup-orphan-sidecars" type="checkbox"><span class="switch"></span><span>清理孤立配套文件</span></label></div><div class="settings-row-description"><strong>自动清理孤立配套文件和空目录</strong><span>检查时清理找不到对应视频的 NFO 和字幕，以及只剩图片或配套文件的子目录。原本就为空的子目录也会清理。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="debug-mode" type="checkbox"><span class="switch"></span><span>调试模式</span></label></div><div class="settings-row-description"><strong>记录检查详情和接口响应</strong><span>「接口响应」日志显示请求耗时，展开后可查看并复制脱敏后的 JSON。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label for="log-retention-days">日志保存时间<input id="log-retention-days" type="number" min="1" max="365" step="1">天</label></div><div class="settings-row-description"><strong>自动清理过期日志</strong><span>默认保存 15 天；清理按时间执行，不限制日志总条数。</span></div></div>
-      </div>
+      <section class="settings-group poster-watermark-settings" aria-labelledby="poster-watermark-title">
+        <div class="settings-group-heading">
+          <h3 id="poster-watermark-title">海报水印</h3>
+          <p>每种水印可单独开启和定位，同角落的标签横向排列。</p>
+        </div>
+        <div class="poster-watermark-layout">
+          <div id="poster-watermark-controls">
+            <div class="poster-watermark-card">
+              <label class="toggle"><input id="poster-language-watermark" type="checkbox" checked><span class="switch"></span><span>语言水印</span></label>
+              <label class="poster-watermark-position" for="poster-language-watermark-position">位置
+                <select id="poster-language-watermark-position" aria-label="语言水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
+              </label>
+              <p>按影片版本显示「内嵌中文」或「外挂中文」。</p>
+            </div>
+            <div class="poster-watermark-card">
+              <label class="toggle"><input id="poster-resolution-watermark" type="checkbox" checked><span class="switch"></span><span>分辨率水印</span></label>
+              <label class="poster-watermark-position" for="poster-resolution-watermark-position">位置
+                <select id="poster-resolution-watermark-position" aria-label="分辨率水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
+              </label>
+              <p>显示影片的 4K 或 1080P 分辨率。</p>
+            </div>
+            <div class="poster-watermark-card">
+              <label class="toggle"><input id="poster-year-watermark" type="checkbox" checked><span class="switch"></span><span>年份水印</span></label>
+              <label class="poster-watermark-position" for="poster-year-watermark-position">位置
+                <select id="poster-year-watermark-position" aria-label="年份水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
+              </label>
+              <p>显示影片发行年份，无发行日期时隐藏。</p>
+            </div>
+          </div>
+          <figure class="poster-watermark-preview">
+            <figcaption><strong>实时预览</strong><span>示例仅用于预览</span></figcaption>
+            <div id="poster-preview-examples" class="poster-preview-examples">
+              <label>示例语言
+                <select id="poster-preview-language">
+                  <option value="external">外挂中文</option>
+                  <option value="embedded">内嵌中文</option>
+                </select>
+              </label>
+              <label>示例分辨率
+                <select id="poster-preview-resolution">
+                  <option value="4k">4K</option>
+                  <option value="1080p">1080P</option>
+                </select>
+              </label>
+            </div>
+            <div class="poster-watermark-preview-image">
+              <img class="poster-preview-cover" src="poster-labels/preview-poster.png" alt="海报水印预览" width="379" height="538" loading="lazy">
+              <div id="poster-preview-top_left" class="poster-preview-corner">
+                <span id="poster-preview-language-badge" class="poster-preview-badge">
+                  <img src="poster-labels/preview-badge-external.png" data-preview-label="external" alt="外挂中文">
+                  <img src="poster-labels/preview-badge-embedded.png" data-preview-label="embedded" alt="内嵌中文" hidden>
+                </span>
+                <span id="poster-preview-resolution-badge" class="poster-preview-badge">
+                  <img src="poster-labels/preview-badge-4k.png" data-preview-label="4k" alt="4K">
+                  <img src="poster-labels/preview-badge-1080p.png" data-preview-label="1080p" alt="1080P" hidden>
+                </span>
+                <span id="poster-preview-year-badge" class="poster-preview-badge">
+                  <img src="poster-labels/preview-badge-year.png" alt="2025">
+                </span>
+              </div>
+              <div id="poster-preview-top_right" class="poster-preview-corner at-right"></div>
+              <div id="poster-preview-bottom_left" class="poster-preview-corner at-bottom"></div>
+              <div id="poster-preview-bottom_right" class="poster-preview-corner at-bottom at-right"></div>
+            </div>
+          </figure>
+        </div>
+      </section>
       <div class="settings-save-bar"><span>更改需要保存后才会生效。</span><button id="save-settings-footer" class="primary" type="button">保存设置</button></div>
       </section>
 
@@ -147,6 +236,30 @@
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
+
+  <dialog id="task-queue-dialog" aria-labelledby="task-queue-title">
+    <form method="dialog" class="task-queue-heading dialog-head">
+      <h2 id="task-queue-title">任务队列</h2>
+      <button id="task-queue-close" class="icon-button" aria-label="关闭任务队列" autofocus>×</button>
+    </form>
+    <div id="task-queue-content">
+      <p id="task-queue-notice" class="task-queue-notice" role="status" hidden></p>
+      <section id="active-task-section" aria-labelledby="active-task-title" hidden>
+        <h3 id="active-task-title">当前任务</h3>
+        <ul id="active-task-list" class="task-queue-list"></ul>
+      </section>
+      <section aria-labelledby="pending-task-title">
+        <h3 id="pending-task-title">等待执行 <span id="pending-task-count" class="count-label"></span></h3>
+        <p id="task-queue-empty" class="muted">正在读取任务队列…</p>
+        <ol id="pending-task-list" class="task-queue-list"></ol>
+      </section>
+      <section aria-labelledby="completed-task-title">
+        <h3 id="completed-task-title">最近 24 小时已完成 <span id="completed-task-count" class="count-label"></span></h3>
+        <p id="completed-task-empty" class="muted" hidden>最近 24 小时暂无已完成任务。</p>
+        <ul id="completed-task-list" class="task-queue-list"></ul>
+      </section>
+    </div>
+  </dialog>
 
   <dialog id="cover-dialog" aria-labelledby="cover-title">
     <div id="cover-viewer" class="cover-viewer">
@@ -183,6 +296,10 @@
       <label for="download-dir">下载文件夹</label><input id="download-dir" required placeholder="例如：/vol1/video/三上悠亚">
       <p class="path-hint">填写飞牛与下载器都能访问的绝对路径。</p>
       <label class="toggle wash-toggle"><input id="exclude-non-chinese" type="checkbox" checked><span class="switch"></span><span>排除非中文影片</span></label>
+      <label class="toggle wash-toggle"><input id="uncensored-only" type="checkbox" checked><span class="switch"></span><span>无码破解</span></label>
+      <p class="path-hint">开启后只处理带有 AI破解 标签，且命中设置中识别关键字的资源。</p>
+      <label class="toggle wash-toggle scrape-only-toggle"><input id="skip-new-downloads" type="checkbox" aria-describedby="skip-new-downloads-hint"><span class="switch"></span><span>仅刮削不下载</span></label>
+      <p id="skip-new-downloads-hint" class="path-hint">开启后跳过订阅搜索、下载新影片和在线洗版，继续刮削本地影片资料。</p>
       <label class="toggle wash-toggle"><input id="wash-enabled" type="checkbox" checked><span class="switch"></span><span>自动洗版并清理旧版本</span></label>
       <div class="rank-guide"><b>洗版顺序</b><span>先比语言：内嵌中文 ＞ 中文字幕 ＞ 非中文</span><span>同语言再比分辨率：4K ＞ 1080p ＞ 其他</span></div>
       <p id="subscription-save-error" role="alert" hidden></p>

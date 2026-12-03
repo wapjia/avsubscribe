@@ -5,6 +5,18 @@ from pathlib import Path
 
 
 class BuildVersionTests(unittest.TestCase):
+    def test_subscription_sidebar_supports_drag_sorting_and_persistence(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "app/www/index.html").read_text(encoding="utf-8")
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
+        backend = (root / "app/bin/app.py").read_text(encoding="utf-8")
+        self.assertIn('id="subscription-menu"', html)
+        self.assertIn('row.draggable = true', script)
+        self.assertIn('api("/api/subscriptions/order"', script)
+        self.assertIn("/api/subscriptions/order", backend)
+        self.assertIn(".subscription-nav-row.dragging", css)
+
     def test_header_uses_the_supplied_application_icon(self):
         root = Path(__file__).resolve().parents[1]
         html = (root / "app/www/index.html").read_text(encoding="utf-8")
@@ -72,7 +84,8 @@ class BuildVersionTests(unittest.TestCase):
         self.assertLess(dashboard, actresses)
         self.assertIn('id="actresses-view"', html)
         self.assertIn('id="actress-body"', html)
-        self.assertIn('api("/api/actresses")', script)
+        self.assertIn('api(`/api/actresses?${params}`)', script)
+        self.assertIn('api("/api/actresses/names")', script)
         self.assertIn('api("/api/actresses/add"', script)
         self.assertIn('api("/api/actresses/merge"', script)
         self.assertIn("actress-mteam-search", script)
@@ -106,6 +119,33 @@ class BuildVersionTests(unittest.TestCase):
         self.assertIn('id="existing-keyword"', html)
         self.assertIn('id="clear-existing-keyword"', html)
 
+    def test_unbound_local_versions_offer_manual_mteam_id_binding(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        backend = (root / "app/bin/app.py").read_text(encoding="utf-8")
+        self.assertIn('if (!file.mteam_id)', script)
+        self.assertIn('makeButton("绑定 ID", "mteam-bind-marker"', script)
+        self.assertIn("/bind-mteam-id", script)
+        self.assertIn("bind_subscription_video_mteam_id(", backend)
+        self.assertIn('previous.get("id_source") == "manual"', backend)
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
+        self.assertIn(".version-markers .mteam-bind-marker", css)
+
+    def test_uncensored_filter_settings_and_subscription_toggle_are_exposed(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "app/www/index.html").read_text(encoding="utf-8")
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        backend = (root / "app/bin/app.py").read_text(encoding="utf-8")
+        self.assertIn('id="uncensored-keyword-tags"', html)
+        self.assertIn('id="uncensored-only" type="checkbox" checked', html)
+        self.assertIn("uncensored_keywords: [...uncensoredKeywords", script)
+        self.assertIn('$("#uncensored-only").checked = item?.uncensored_only !== false', script)
+        self.assertIn('$("#uncensored-only").checked', script)
+        self.assertIn('candidate.get("labels_new", [])', backend)
+        self.assertIn('f"{small_descr}\\n{descr}"', backend)
+        self.assertIn("def strip_legacy_ltx_suffix", backend)
+        self.assertIn("const searchKeyword = actress.chinese_name?.trim() || canonicalName;", script)
+
     def test_desktop_video_refresh_and_nfo_actions_follow_the_version_link(self):
         css = (Path(__file__).resolve().parents[1] / "app/www/style.css").read_text(encoding="utf-8")
         self.assertIn("@media (min-width: 601px)", css)
@@ -116,17 +156,45 @@ class BuildVersionTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         html = (root / "app/www/index.html").read_text(encoding="utf-8")
         script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
         self.assertIn('id="poster-language-watermark" type="checkbox" checked', html)
         self.assertIn('id="poster-resolution-watermark" type="checkbox" checked', html)
+        self.assertIn('id="poster-year-watermark" type="checkbox" checked', html)
         self.assertIn('settings.poster_language_watermark !== false', script)
         self.assertIn('settings.poster_resolution_watermark !== false', script)
+        self.assertIn('settings.poster_year_watermark !== false', script)
         self.assertIn('poster_language_watermark: $("#poster-language-watermark").checked', script)
         self.assertIn('poster_resolution_watermark: $("#poster-resolution-watermark").checked', script)
+        self.assertIn('poster_year_watermark: $("#poster-year-watermark").checked', script)
+        for category in ("language", "resolution", "year"):
+            self.assertIn(f'id="poster-{category}-watermark-position"', html)
+        for position in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            self.assertIn(f'<option value="{position}">', html)
+        self.assertIn('settings.poster_language_watermark_position || settings.poster_watermark_position || "top_left"', script)
+        self.assertIn('poster_language_watermark_position: $("#poster-language-watermark-position").value', script)
+        self.assertIn('poster_resolution_watermark_position: $("#poster-resolution-watermark-position").value', script)
+        self.assertIn('poster_year_watermark_position: $("#poster-year-watermark-position").value', script)
+        self.assertIn("function renderPosterWatermarkPreview()", script)
+        self.assertIn('$("#poster-watermark-controls").addEventListener("change", renderPosterWatermarkPreview)', script)
+        self.assertIn('class="poster-watermark-preview-image"', html)
+        self.assertIn('src="poster-labels/preview-poster.png"', html)
+        self.assertIn('id="poster-preview-resolution"', html)
+        self.assertIn('alt="海报水印预览" width="379" height="538"', html)
+        self.assertIn("aspect-ratio: 379 / 538", css)
+        self.assertIn('class="poster-watermark-layout"', html)
+        self.assertIn('id="poster-preview-language"', html)
+        self.assertNotIn("/api/poster-watermark-preview", script)
+        cgi = (root / "app/ui/index.cgi").read_text(encoding="utf-8")
+        self.assertIn("/poster-labels/preview-poster.png", cgi)
+        for label in ("embedded", "external", "4k", "1080p", "year"):
+            asset = f"poster-labels/preview-badge-{label}.png"
+            self.assertIn(f'src="{asset}"', html)
+            self.assertIn(f"/{asset}", cgi)
+            self.assertTrue((root / "app/www" / asset).is_file())
 
     def test_mobile_local_video_cards_use_compact_content_sized_rows(self):
         css = (Path(__file__).resolve().parents[1] / "app/www/style.css").read_text(encoding="utf-8")
         self.assertIn("grid-auto-rows: min-content; align-content: start", css)
-        self.assertIn("max-height: clamp(280px, 68dvh, 680px)", css)
         self.assertIn("grid-row: calc(2 * var(--file-index) + 2)", css)
         self.assertIn("grid-row: calc(2 * var(--file-index) + 1)", css)
         self.assertIn("grid-column: 1; grid-row: 1 / span 2", css)

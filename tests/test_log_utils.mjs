@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterLogEntries, matchesKeywords, selectLogRound, splitHttpLog } from "../app/www/log-utils.mjs";
+import { filterLogEntries, logSeparatorPhase, matchesKeywords, selectLogRound, splitHttpLog } from "../app/www/log-utils.mjs";
 
 test("request parameters stay separate from the response JSON when copying", () => {
   const heading = "M-Team /dmm/dmmInfo · HTTP 200(缓存) · CAWB-040 · 耗时 1.04 秒";
@@ -50,6 +50,15 @@ test("multi-subscription separators still copy the complete shared run", () => {
   assert.deepEqual(selectLogRound(entries, 6, "round").map((entry) => entry.id), [1, 2, 3, 4, 5, 6]);
 });
 
+test("a file repair separator uses the heading even when the filename contains a phase word", () => {
+  const begin = separator(1, "repair-1", "本轮修复开始 · 单文件修复 · ABC-123 结束.mp4");
+  const end = separator(4, "repair-1", "本轮修复结束 · 单文件修复 · ABC-123 开始.mp4 · 完成");
+  const entries = [begin, line(2, "repair-2", "another job"), line(3, "repair-1", "resumed"), end];
+  assert.equal(logSeparatorPhase(begin), "start");
+  assert.equal(logSeparatorPhase(end), "end");
+  assert.deepEqual(selectLogRound(entries, 4, "repair-1").map((entry) => entry.id), [1, 3, 4]);
+});
+
 test("malformed boundary falls back to strict round id filtering", () => {
   const entries = [line(1, "round-1", "older"), line(2, "round-2", "selected")];
   assert.deepEqual(selectLogRound(entries, 99, "round-2").map((entry) => entry.message), ["selected"]);
@@ -70,4 +79,18 @@ test("filtered logs keep separators only for rounds with matching log entries", 
     separator(6, "round-2", "本轮检查结束"),
   ];
   assert.deepEqual(filterLogEntries(entries, (entry) => entry.message.includes("IPZZ")).map((entry) => entry.id), [1, 2, 3]);
+});
+
+test("category filtering keeps check and repair separators independently of keyword filtering", () => {
+  const entries = [
+    separator(1, "check", "本轮检查开始"), line(2, "check", "检查 IPZZ-079"),
+    separator(3, "check", "本轮检查结束"),
+    separator(4, "repair", "本轮修复开始 · IPZZ-079"), line(5, "repair", "修复完成"),
+    separator(6, "repair", "本轮修复结束"),
+  ];
+  const matchesCategory = (entry) => entry.id === 5;
+  const matchesKeyword = (entry) => entry.message.includes("IPZZ");
+  assert.deepEqual(filterLogEntries(entries, null, matchesCategory).map((entry) => entry.id), [1, 3, 4, 5, 6]);
+  assert.deepEqual(filterLogEntries(entries, matchesKeyword, matchesCategory).map((entry) => entry.id), [1, 3, 4]);
+  assert.deepEqual(filterLogEntries(entries).map((entry) => entry.id), [1, 2, 3, 4, 5, 6]);
 });

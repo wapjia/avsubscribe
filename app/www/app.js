@@ -1,17 +1,20 @@
 import { TrimApp } from "./vendor/trim-web-app.js";
 import { APP_VERSION } from "./version.js";
-import { filterLogEntries, matchesKeywords, selectLogRound, splitHttpLog } from "./log-utils.mjs";
+import { filterLogEntries, logSeparatorPhase, matchesKeywords, selectLogRound, splitHttpLog } from "./log-utils.mjs";
 import { activeRepairForVideo, repairPhaseLabel, videoRepairStatus } from "./repair-status.mjs";
 
 const $ = (selector) => document.querySelector(selector);
+const mobileLayout = window.matchMedia("(max-width: 760px)");
 const fnosApp = new TrimApp();
 const dialog = $("#subscription-dialog");
+const taskQueueDialog = $("#task-queue-dialog");
+const taskQueueContent = $("#task-queue-content");
 const form = $("#subscription-form");
 let subscriptions = [];
 let activity = [];
 let logEntries = [];
 const expandedResponseLogs = new Set();
-let busy = false;
+const submittingChecks = new Set();
 let toastTimer = 0;
 let activeView = "all";
 let selectedSubscriptionId = "";
@@ -22,9 +25,21 @@ let existingVideosLoading = false;
 let existingVideosError = "";
 let existingVideosRequest = 0;
 let actresses = [];
+let actressGroups = [];
+let actressNames = [];
+let actressNamesRevision = 0;
 let actressesLoading = null;
 let actressRequestRevision = 0;
 let lastActressesRefresh = 0;
+let actressPageCursor = null;
+let actressPagesLoaded = 0;
+let actressTotal = 0;
+let actressMatched = 0;
+let actressSearchTimer = 0;
+let actressQuery = "";
+let actressLoadError = false;
+let actressRetryAppend = false;
+const ACTRESS_PAGE_SIZE = 50;
 const actressDrafts = new Map();
 const actressProfileQueue = new Map();
 const subscriptionActressProfiles = new Map();
@@ -56,6 +71,13 @@ let lastStatusState = "";
 let currentStatus = {};
 let repairJobs = [];
 const awaitedRepairJobs = new Set();
+let taskStateRevision = 0;
+let taskQueueRequest = 0;
+let taskQueue = null;
+let loadingTaskQueue = false;
+let cancellingQueueTask = "";
+let taskQueueDrag = null;
+let savingTaskQueueOrder = false;
 let refreshInFlight = false;
 let activityRefreshInFlight = false;
 let subscriptionRefreshInFlight = false;
@@ -73,6 +95,7 @@ let lastLogId = 0;
 const LOG_PAGE_SIZE = 200;
 let blacklistNumbers = [];
 let searchKeywords = [];
+let uncensoredKeywords = ["LTX"];
 let pathMappings = [];
 const videoSubtitleRequests = new Map();
 const videoFileInfoRequests = new Map();
@@ -144,13 +167,17 @@ function subscriptionSearchKeyword(subscription) {
 
 function subscriptionSearchKeywords(subscription) {
   const savedKeywords = Array.isArray(subscription?.search_keywords)
-    ? subscription.search_keywords.map((value) => String(value || "").trim()).filter(Boolean)
+    ? subscription.search_keywords.map(stripLegacyLtxSuffix).filter(Boolean)
     : [];
   if (savedKeywords.length) return savedKeywords;
-  if (String(subscription?.search_keyword || "").trim()) return [String(subscription.search_keyword).trim()];
+  if (stripLegacyLtxSuffix(subscription?.search_keyword)) return [stripLegacyLtxSuffix(subscription.search_keyword)];
   const performer = String(subscription?.performer || "").trim();
-  const legacyKeyword = String(subscription?.keywords || "").trim();
-  return [[performer, legacyKeyword || "ltx"].filter(Boolean).join(" ")];
+  const legacyKeyword = stripLegacyLtxSuffix(subscription?.keywords);
+  return [[performer, legacyKeyword].filter(Boolean).join(" ")];
+}
+
+function stripLegacyLtxSuffix(value) {
+  return String(value || "").trim().replace(/(?:^|\s+)ltx\s*$/i, "").trim();
 }
 
 function renderSearchKeywordTags() {
@@ -180,7 +207,7 @@ function renderSearchKeywordTags() {
 }
 
 function addSearchKeywords(value) {
-  const keywords = String(value || "").split(/[，,]/).map((item) => item.trim()).filter(Boolean);
+  const keywords = String(value || "").split(/[，,]/).map(stripLegacyLtxSuffix).filter(Boolean);
   for (const keyword of keywords) {
     if (keyword.length > 200) {
       toast("每组搜索关键字不能超过 200 个字符。", true);
@@ -196,6 +223,56 @@ function addSearchKeywords(value) {
   }
   $("#search-keyword").value = "";
   renderSearchKeywordTags();
+  return true;
+}
+
+function renderUncensoredKeywordTags() {
+  const container = $("#uncensored-keyword-tags");
+  const input = $("#uncensored-keyword");
+  container.replaceChildren();
+  for (const keyword of uncensoredKeywords) {
+    const tag = document.createElement("span");
+    tag.className = "blacklist-tag search-keyword-tag";
+    const text = document.createElement("span");
+    text.textContent = keyword;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "blacklist-remove";
+    remove.textContent = "×";
+    remove.title = `移除识别关键字 ${keyword}`;
+    remove.setAttribute("aria-label", `移除识别关键字 ${keyword}`);
+    remove.addEventListener("click", () => {
+      if (uncensoredKeywords.length <= 1) {
+        toast("至少保留一条无码破解识别关键字。", true);
+        return;
+      }
+      uncensoredKeywords = uncensoredKeywords.filter((value) => value !== keyword);
+      renderUncensoredKeywordTags();
+      input.focus();
+    });
+    tag.append(text, remove);
+    container.append(tag);
+  }
+  container.append(input);
+}
+
+function addUncensoredKeywords(value) {
+  const keywords = String(value || "").split(/[，,]/).map((item) => item.trim().replace(/\s+/g, " ")).filter(Boolean);
+  for (const keyword of keywords) {
+    if (keyword.length > 200) {
+      toast("每条识别关键字不能超过 200 个字符。", true);
+      return false;
+    }
+    if (!uncensoredKeywords.some((existing) => existing.toLocaleLowerCase() === keyword.toLocaleLowerCase())) {
+      if (uncensoredKeywords.length >= 30) {
+        toast("识别关键字最多添加 30 条。", true);
+        return false;
+      }
+      uncensoredKeywords.push(keyword);
+    }
+  }
+  $("#uncensored-keyword").value = "";
+  renderUncensoredKeywordTags();
   return true;
 }
 
@@ -568,6 +645,8 @@ function updateVideoRefreshButton(button, state) {
   const waiting = state?.state === "waiting";
   const skipped = state?.state === "skipped";
   button.disabled = Boolean(pending || state?.locked);
+  const bind = button.parentElement?.querySelector(".mteam-bind-marker");
+  if (bind) bind.disabled = button.disabled;
   button.classList.toggle("is-refreshing", Boolean(pending));
   button.classList.toggle("refresh-success", Boolean(success));
   button.classList.toggle("refresh-error", Boolean(failed));
@@ -600,25 +679,63 @@ function currentVideoRepairStatus(button) {
   return job ? videoRepairStatus(job, code, path) : videoRefreshStates.get(refreshKey);
 }
 
-async function refreshVideoInformation(subscriptionId, code, file) {
-  const key = videoRefreshKey(subscriptionId, file.path);
+async function refreshVideoInformation(button, file) {
+  const { subscriptionId, code, refreshKey: key } = button.dataset;
   if (videoRefreshStates.get(key)?.state === "pending" || activeRepairForVideo(repairJobs, subscriptionId, file.path)) return;
   videoRefreshStates.set(key, { state: "pending", startedAt: Date.now(), phaseLabel: "正在排队" });
-  renderExistingVideos();
+  updateVideoRefreshButton(button, currentVideoRepairStatus(button));
   try {
     const result = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/repair`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: file.path, code })
     });
     videoRefreshStates.delete(key);
-    awaitedRepairJobs.add(result.job_id);
-    repairJobs = [...repairJobs.filter((job) => job.job_id !== result.job_id), result];
-    renderDataRepairStatus(repairJobs);
+    acceptQueuedRepair(result);
     toast(result.message || "视频数据修复已排队。");
   } catch (error) {
     videoRefreshStates.set(key, { state: "error", message: error.message });
     toast(`${code} 修复失败：${error.message}`, true);
-    renderExistingVideos();
+    const currentButton = button.isConnected ? button
+      : $("#existing-body").querySelector(`.video-refresh[data-refresh-key="${CSS.escape(key)}"]`);
+    if (currentButton) updateVideoRefreshButton(currentButton, currentVideoRepairStatus(currentButton));
   }
+}
+
+async function bindVideoMteamId(subscriptionId, code, file) {
+  const entered = window.prompt(`请输入 ${code}（${file.name}）对应的 M-Team 资源 ID：`);
+  if (entered === null) return;
+  const mteamId = entered.trim();
+  if (!/^\d{5,}$/.test(mteamId)) {
+    toast("M-Team ID 必须是至少 5 位数字。", true);
+    return;
+  }
+  const key = videoRefreshKey(subscriptionId, file.path);
+  if (videoRefreshStates.get(key)?.state === "pending" || activeRepairForVideo(repairJobs, subscriptionId, file.path)) return;
+  videoRefreshStates.set(key, { state: "pending", startedAt: Date.now(), phaseLabel: "正在绑定 ID" });
+  renderExistingVideos();
+  let bound = false;
+  try {
+    const result = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos/${encodeURIComponent(code)}/bind-mteam-id`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: file.path, mteam_id: mteamId }),
+    });
+    bound = true;
+    file.mteam_id = result.mteam_id;
+    videoRefreshStates.set(key, { state: "pending", startedAt: Date.now(), phaseLabel: "正在排队修复" });
+    renderExistingVideos();
+    const job = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/repair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: file.path, code }),
+    });
+    videoRefreshStates.delete(key);
+    acceptQueuedRepair(job);
+    toast(`已绑定 M-Team ID ${result.mteam_id}，并开始修复视频资料。`);
+  } catch (error) {
+    videoRefreshStates.set(key, { state: "error", message: bound ? `ID 已绑定，但修复未能排队：${error.message}` : error.message });
+    toast(bound ? `ID 已绑定，但修复未能排队：${error.message}` : `绑定失败：${error.message}`, true);
+  }
+  renderExistingVideos();
 }
 
 function renderBlacklistTags() {
@@ -690,16 +807,23 @@ function renderSubscriptions() {
     for (const item of subscriptions) {
       const row = document.createElement("div");
       row.className = `subscription-nav-row${activeView === "subscription" && selectedSubscriptionId === item.id ? " active" : ""}`;
+      row.dataset.subscriptionId = item.id;
+      row.draggable = true;
+      row.title = "拖动以调整订阅顺序";
       const button = document.createElement("button");
       button.type = "button";
       button.className = "subscription-nav";
+      const dragHandle = document.createElement("span");
+      dragHandle.className = "subscription-drag-handle";
+      dragHandle.textContent = "⠿";
+      dragHandle.setAttribute("aria-hidden", "true");
       const dot = document.createElement("span");
       dot.className = "subscription-dot";
       const label = document.createElement("span");
       label.className = "subscription-nav-label";
       label.dataset.subscriptionId = item.id;
       label.textContent = `${item.performer}(${Number(item.video_count) || 0})`;
-      button.append(dot, label);
+      button.append(dragHandle, dot, label);
       button.addEventListener("click", () => showSubscription(item.id));
       bindSubscriptionActressProfile(button, item, true);
       if (button.actress.profile?.avatar_url) subscriptionAvatarObserver?.observe(button);
@@ -719,14 +843,59 @@ function renderSubscriptions() {
       check.title = `立即检查 ${item.performer}`;
       check.dataset.defaultTitle = check.title;
       check.setAttribute("aria-label", check.title);
-      check.disabled = busy;
       check.addEventListener("click", () => runScan(item.id));
       actions.append(edit, check);
       row.append(button, actions);
       list.append(row);
     }
+    bindSubscriptionSorting(list);
   }
   renderPage();
+}
+
+function bindSubscriptionSorting(list) {
+  let draggedRow = null;
+  list.querySelectorAll(".subscription-nav-row").forEach((row) => {
+    row.addEventListener("dragstart", (event) => {
+      draggedRow = row;
+      row.classList.add("dragging");
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", row.dataset.subscriptionId);
+    });
+    row.addEventListener("dragend", async () => {
+      row.classList.remove("dragging");
+      draggedRow = null;
+      const order = [...list.querySelectorAll(":scope > .subscription-nav-row")]
+        .map((item) => item.dataset.subscriptionId);
+      if (order.every((id, index) => subscriptions[index]?.id === id)) return;
+      const previous = subscriptions;
+      const byId = new Map(subscriptions.map((item) => [item.id, item]));
+      subscriptions = order.map((id) => byId.get(id)).filter(Boolean);
+      subscriptionRevision += 1;
+      try {
+        const saved = await api("/api/subscriptions/order", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ order })
+        });
+        subscriptions = saved;
+        renderSubscriptions();
+      } catch (error) {
+        subscriptions = previous;
+        renderSubscriptions();
+        toast(`保存订阅顺序失败：${error.message}`, true);
+      }
+    });
+    row.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      if (!draggedRow || draggedRow === row) return;
+      event.dataTransfer.dropEffect = "move";
+      const bounds = row.getBoundingClientRect();
+      const insertAfter = event.clientY > bounds.top + bounds.height / 2;
+      list.insertBefore(draggedRow, insertAfter ? row.nextSibling : row);
+    });
+    row.addEventListener("drop", (event) => event.preventDefault());
+  });
 }
 
 function hideActressProfile() {
@@ -897,7 +1066,10 @@ function bindActressProfileTrigger(button, loadProfile, hoverOnly = false) {
   if (hoverOnly) return;
   button.addEventListener("focus", () => { if (button.matches(":focus-visible")) reveal(); });
   button.addEventListener("blur", () => { if (actressProfileAnchor === button) hideActressProfile(); });
-  button.addEventListener("click", () => { if (actressProfileAnchor === button) hideActressProfile(); else reveal(); });
+  button.addEventListener("click", () => {
+    if (button.hasAttribute("href") || actressProfileAnchor === button) hideActressProfile();
+    else reveal();
+  });
 }
 
 function subscriptionActressProfileState(subscription) {
@@ -917,13 +1089,15 @@ function subscriptionActressProfileState(subscription) {
 function bindSubscriptionActressProfile(button, subscription, hoverOnly = false) {
   const state = subscriptionActressProfileState(subscription);
   button.actress = state.actress;
-  bindActressProfileTrigger(button, async () => {
+  const loadProfile = async () => {
     if (!state.actress.profile_pending) return;
     button.profileError = "";
     if (!state.request) {
       const path = `/api/subscriptions/${encodeURIComponent(subscription.id)}/actress-profile`;
       state.request = api(path, { method: "POST" }).then((result) => {
         Object.assign(state.actress, result);
+        const titleLink = $("#selected-title > a");
+        if (titleLink?.actress === state.actress) updateActressShowcaseLink(titleLink, state.actress.profile);
       }).finally(() => { state.request = null; });
     }
     try {
@@ -933,14 +1107,17 @@ function bindSubscriptionActressProfile(button, subscription, hoverOnly = false)
       button.profileError = error.message;
     }
     if (actressProfileAnchor === button) showActressProfile(button);
-  }, hoverOnly);
+  };
+  bindActressProfileTrigger(button, loadProfile, hoverOnly);
+  return loadProfile;
 }
 
 function renderSubscriptionTitle(subscription) {
   const title = $("#selected-title");
   const existing = title.firstElementChild;
-  if (existing && existing.dataset.subscriptionId === subscription?.id && existing.textContent === subscription.performer) {
-    subscriptionActressProfileState(subscription);
+  if (subscription && existing?.dataset.subscriptionId === subscription.id && existing.textContent === subscription.performer) {
+    const { actress } = subscriptionActressProfileState(subscription);
+    updateActressShowcaseLink(existing, actress.profile);
     return;
   }
   if (actressProfileAnchor === existing) hideActressProfile();
@@ -948,13 +1125,15 @@ function renderSubscriptionTitle(subscription) {
     title.textContent = "订阅已删除";
     return;
   }
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "subscription-actress-name";
-  button.dataset.subscriptionId = subscription.id;
-  button.textContent = subscription.performer;
-  bindSubscriptionActressProfile(button, subscription);
-  title.replaceChildren(button);
+  const link = document.createElement("a");
+  link.className = "subscription-actress-name actress-showcase-link";
+  link.dataset.subscriptionId = subscription.id;
+  link.textContent = subscription.performer;
+  const loadProfile = bindSubscriptionActressProfile(link, subscription);
+  updateActressShowcaseLink(link, link.actress.profile);
+  useSystemBrowser(link);
+  title.replaceChildren(link);
+  if (activeView === "subscription") void loadProfile();
 }
 
 document.addEventListener("pointerdown", (event) => {
@@ -978,37 +1157,34 @@ function updateActressShowcaseLink(link, profile) {
   }
 }
 
-function renderActresses(message = "") {
-  const body = $("#actress-body");
-  hideActressProfile();
-  actressProfileObserver?.disconnect();
-  actressProfileQueue.clear();
-  body.replaceChildren();
+function renderActresses() {
   renderActressMergeOptions();
-  const groups = new Map();
-  for (const actress of actresses) {
-    const canonicalName = actress.canonical_name || actress.source_name;
-    if (!groups.has(canonicalName)) groups.set(canonicalName, []);
-    groups.get(canonicalName).push(actress);
+  renderActressRows();
+}
+
+function renderActressRows(groups = actressGroups, append = false) {
+  const body = $("#actress-body");
+  if (!append) {
+    hideActressProfile();
+    actressProfileObserver?.disconnect();
+    actressProfileQueue.clear();
+    body.replaceChildren();
   }
   const count = $("#actress-count");
-  count.textContent = `${groups.size} 位`;
-  if (!groups.size) {
+  count.textContent = actressQuery ? `${actressMatched} / ${actressTotal} 位` : `${actressTotal} 位`;
+  if (!actressGroups.length) {
     const row = document.createElement("tr");
     row.className = "actress-empty-row";
     const cell = document.createElement("td");
     cell.colSpan = 3;
     cell.className = "empty";
-    cell.textContent = message || "暂无女优";
+    cell.textContent = actressQuery ? "没有匹配的女优。" : "暂无女优";
     row.append(cell);
     body.append(row);
     return;
   }
-  const orderedGroups = [...groups].map(([canonicalName, members]) => {
+  for (const { name: canonicalName, members } of groups) {
     const actress = members.find((member) => member.source_name === canonicalName) || members[0];
-    return { canonicalName, members, actress, hasChineseName: Boolean(actress.chinese_name?.trim()) };
-  }).sort((a, b) => Number(a.hasChineseName) - Number(b.hasChineseName));
-  for (const { canonicalName, members, actress } of orderedGroups) {
     const aliases = members.filter((member) => member.source_name !== canonicalName);
     const row = document.createElement("tr");
     const source = document.createElement("td");
@@ -1073,16 +1249,15 @@ function renderActresses(message = "") {
     subscribeWrap.className = "actress-subscribe-wrap";
     subscribeWrap.title = subscribe.title;
     subscribeWrap.append(subscribe);
+    const searchKeyword = actress.chinese_name?.trim() || canonicalName;
     const search = document.createElement("a");
     search.className = "secondary actress-action-button actress-mteam-search";
     search.textContent = "M-Team 搜索";
-    search.href = `https://kp.m-team.cc/browse/adult?keyword=${encodeURIComponent(`${chineseName} ltx`)}`;
+    search.href = `https://kp.m-team.cc/browse/adult?keyword=${encodeURIComponent(searchKeyword)}`;
     search.target = "_blank";
     search.rel = "noopener noreferrer";
-    search.setAttribute("aria-label", `在 M-Team 搜索 ${chineseName} ltx`);
+    search.setAttribute("aria-label", `在 M-Team 搜索 ${searchKeyword}`);
     useSystemBrowser(search);
-    search.setAttribute("aria-disabled", String(!chineseName));
-    if (!chineseName) search.removeAttribute("href");
     save.classList.add("actress-action-button", "actress-save");
     action.append(save, subscribeWrap, search);
     row.append(source, translationCell, action);
@@ -1095,7 +1270,7 @@ function renderActressMergeOptions() {
   const targetSelect = $("#actress-merge-target");
   const previousSource = sourceSelect.value;
   const previousTarget = targetSelect.value;
-  const actressesByName = new Map(actresses.map((actress) => [actress.source_name, actress]));
+  const actressesByName = new Map(actressNames.map((actress) => [actress.source_name, actress]));
   const displayName = (actress) => {
     const canonicalName = actress.canonical_name || actress.source_name;
     const canonical = actressesByName.get(canonicalName);
@@ -1108,7 +1283,7 @@ function renderActressMergeOptions() {
   targetEmpty.value = "";
   targetEmpty.textContent = "不归并（独立名称）";
   targetSelect.append(targetEmpty);
-  for (const actress of actresses) {
+  for (const actress of actressNames) {
     const sourceOption = document.createElement("option");
     sourceOption.value = actress.source_name;
     sourceOption.textContent = displayName(actress);
@@ -1124,20 +1299,94 @@ function renderActressMergeOptions() {
   if ([...targetSelect.options].some((option) => option.value === previousTarget)) targetSelect.value = previousTarget;
 }
 
-async function loadActresses() {
-  if (actressesLoading) return actressesLoading;
+async function loadActressNames() {
+  if (!$("#actress-merge-panel").open) return;
+  const revision = ++actressNamesRevision;
+  try {
+    const names = await api("/api/actresses/names");
+    if (revision !== actressNamesRevision) return;
+    actressNames = names;
+    renderActressMergeOptions();
+  } catch (error) {
+    if (activeView === "actresses") toast(`读取归并选项失败：${error.message}`, true);
+  }
+}
+
+const actressPageObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
+  if (entries.some((entry) => entry.isIntersecting) && activeView === "actresses" && actressPageCursor && !actressLoadError) {
+    void loadActresses({ append: true });
+  }
+}, { rootMargin: "0px 0px 120px" }) : null;
+
+function loadActresses({ append = false, reset = false, background = false } = {}) {
+  if (actressesLoading && !reset) return actressesLoading;
+  clearTimeout(actressSearchTimer);
+  actressSearchTimer = 0;
+  if (reset) actressRequestRevision++;
   const revision = actressRequestRevision;
   lastActressesRefresh = Date.now();
-  actressesLoading = api("/api/actresses").then((result) => {
+  const status = $("#actress-history-status");
+  const retry = $("#actress-page-retry");
+  const params = new URLSearchParams({ limit: String(ACTRESS_PAGE_SIZE), keyword: actressQuery });
+  if (append) params.set("after", actressPageCursor);
+  actressPageObserver?.unobserve(status);
+  retry.hidden = true;
+  if (!background) status.textContent = append ? "正在加载更多女优…" : "正在读取女优列表…";
+  const request = api(`/api/actresses?${params}`).then((result) => {
     if (revision !== actressRequestRevision) return;
-    actresses = result;
-    if (activeView === "actresses" && !actressEditorIsActive()) renderActresses();
+    if (background && actressEditorIsActive()) {
+      if (actressPageCursor) actressPageObserver?.observe(status);
+      retry.hidden = !actressPageCursor || Boolean(actressPageObserver);
+      return;
+    }
+    const known = new Set(append ? actressGroups.map(({ name }) => name) : []);
+    const incoming = result.items.filter(({ name }) => !known.has(name));
+    actressPageCursor = result.next_cursor;
+    actressLoadError = false;
+    actressGroups = append ? actressGroups.concat(incoming) : incoming;
+    actresses = actressGroups.flatMap(({ members }) => members);
+    actressTotal = result.total;
+    actressMatched = result.matched;
+    actressPagesLoaded = append ? actressPagesLoaded + 1 : 1;
+    renderActressRows(incoming, append);
+    status.textContent = actressPageCursor ? "滚动到底部加载更多" : actressGroups.length ? "已加载全部结果" : "";
+    if (actressPageCursor && actressPageObserver) actressPageObserver.observe(status);
+    retry.textContent = "加载更多";
+    retry.hidden = !actressPageCursor || Boolean(actressPageObserver);
   }).catch((error) => {
-    toast(`读取女优列表失败：${error.message}`, true);
+    if (revision !== actressRequestRevision) return;
+    actressLoadError = true;
+    actressRetryAppend = append;
+    status.textContent = `读取女优列表失败：${error.message}`;
+    retry.textContent = "重试";
+    retry.hidden = false;
   }).finally(() => {
-    actressesLoading = null;
+    if (actressesLoading === request) actressesLoading = null;
   });
+  actressesLoading = request;
   return actressesLoading;
+}
+
+function searchActresses() {
+  const input = $("#actress-keyword");
+  $("#clear-actress-keyword").hidden = !input.value;
+  const query = input.value.trim();
+  if (query === actressQuery) return;
+  actressQuery = query;
+  actressRequestRevision++;
+  actressPageCursor = null;
+  actressPagesLoaded = 0;
+  actressLoadError = false;
+  actressGroups = [];
+  actresses = [];
+  const status = $("#actress-history-status");
+  actressPageObserver?.unobserve(status);
+  $("#actress-page-retry").hidden = true;
+  $("#actress-body").replaceChildren();
+  $("#actress-count").textContent = "";
+  status.textContent = "正在搜索…";
+  clearTimeout(actressSearchTimer);
+  actressSearchTimer = setTimeout(() => void loadActresses({ reset: true }), 250);
 }
 
 function actressEditorIsActive() {
@@ -1147,7 +1396,6 @@ function actressEditorIsActive() {
 async function saveActressTranslation(sourceName, chineseName, button, state) {
   if (button.disabled) return;
   chineseName = chineseName.trim();
-  actressRequestRevision++;
   button.disabled = true;
   button.textContent = "保存中";
   state.textContent = "";
@@ -1157,12 +1405,23 @@ async function saveActressTranslation(sourceName, chineseName, button, state) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source_name: sourceName, chinese_name: chineseName })
     });
-    actresses = actresses.map((actress) => actress.source_name === sourceName ? { ...actress, chinese_name: result.chinese_name } : actress);
+    for (const rows of [actresses, actressNames]) {
+      const actress = rows.find((entry) => entry.source_name === sourceName);
+      if (actress) actress.chinese_name = result.chinese_name;
+    }
     actressDrafts.delete(sourceName);
     const input = button.closest("tr")?.querySelector("input");
     if (input) input.value = result.chinese_name || "";
     state.textContent = result.chinese_name ? "已保存" : "已清除";
-    if (activeView === "actresses") renderActresses();
+    if (activeView === "actresses") {
+      renderActressMergeOptions();
+      void loadActressNames();
+      if (actressQuery) {
+        await loadActresses({ reset: true });
+      } else {
+        renderActressRows();
+      }
+    }
     toast(result.chinese_name ? `${sourceName} 的中文名已保存。` : `${sourceName} 的手动译名已清除。`);
   } catch (error) {
     state.textContent = "保存失败";
@@ -1183,9 +1442,7 @@ async function mergeActress(sourceName, canonicalName, button, state) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source_name: sourceName, canonical_name: canonicalName }),
     });
-    actressRequestRevision++;
-    if (actressesLoading) await actressesLoading;
-    await loadActresses();
+    await Promise.all([loadActresses({ reset: true }), loadActressNames()]);
     state.textContent = "归并已保存";
   } catch (error) {
     state.textContent = error.message;
@@ -1218,6 +1475,7 @@ function renderPage() {
   }
   const selected = subscriptions.find((item) => item.id === selectedSubscriptionId);
   renderSubscriptionTitle(selected);
+  $("#subscription-details-toggle").hidden = !selected;
   const description = $("#selected-description");
   description.replaceChildren();
   if (!selected) description.textContent = "查看订阅设置";
@@ -1229,7 +1487,8 @@ function renderPage() {
   summary.replaceChildren();
   if (selected) {
     const downloadPath = mapDownloaderPath(selected.download_dir).replace(/\/$/, "");
-    const details = [["搜索关键字", subscriptionSearchKeywords(selected)], ["飞牛目录", selected.download_dir], ["下载器路径", `${downloadPath}/〈番号〉`], ["自动洗版", selected.wash_enabled ? "开启" : "关闭"]];
+    const washState = selected.skip_new_downloads ? "暂停（仅刮削不下载）" : selected.wash_enabled ? "开启" : "关闭";
+    const details = [["搜索关键字", subscriptionSearchKeywords(selected)], ["飞牛目录", selected.download_dir], ["下载器路径", `${downloadPath}/〈番号〉`], ["自动洗版", washState]];
     for (const [labelText, valueText] of details) {
       const item = document.createElement("div");
       item.className = "detail-item";
@@ -1268,6 +1527,7 @@ function renderPage() {
   }
   renderActivity();
   renderLogs(logEntries);
+  renderScanButtons();
   const scopeKey = activeView === "subscription"
     ? `subscription:${selected?.performer || ""}`
     : activeView === "all" ? "all" : "";
@@ -1277,7 +1537,14 @@ function renderPage() {
   }
 }
 
+function setSubscriptionDetailsExpanded(expanded) {
+  const button = $("#subscription-details-toggle");
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "收起详情" : "展开详情";
+}
+
 function showSubscription(id) {
+  if (activeView !== "subscription" || selectedSubscriptionId !== id) setSubscriptionDetailsExpanded(false);
   selectedSubscriptionId = id;
   activeView = "subscription";
   existingForId = "";
@@ -1330,9 +1597,11 @@ function galleryThumbnail(item, subscriptionId) {
   image.loading = "lazy";
   image.decoding = "async";
   image.referrerPolicy = "no-referrer";
+  const isCoverFallback = () => Boolean(displayed && displayed !== poster && covers.includes(displayed));
   function showNextThumbnail() {
     displayed = thumbnails.shift() || "";
-    thumbnail.classList.toggle("is-poster", Boolean(displayed && displayed === poster));
+    thumbnail.classList.remove("is-landscape-cover");
+    thumbnail.classList.toggle("is-poster", Boolean(displayed && displayed === poster) || isCoverFallback());
     if (displayed) {
       image.src = displayed;
       thumbnail.append(image);
@@ -1341,6 +1610,9 @@ function galleryThumbnail(item, subscriptionId) {
       thumbnail.classList.add("cover-thumbnail-unavailable");
     }
   }
+  image.addEventListener("load", () => {
+    thumbnail.classList.toggle("is-landscape-cover", isCoverFallback() && image.naturalWidth > image.naturalHeight);
+  });
   image.addEventListener("error", () => {
     failed.add(displayed);
     showNextThumbnail();
@@ -1383,10 +1655,10 @@ function renderVideoNumber(code) {
   return label;
 }
 
-function renderExistingVideos() {
+function renderExistingVideos({ preserveScroll = false } = {}) {
   hideCoverHoverPreview();
   const body = $("#existing-body");
-  body.replaceChildren();
+  const rows = document.createDocumentFragment();
   const numberKey = (value) => value.normalize("NFKC").toLowerCase().replace(/[\s_\-‐‑–—]+/g, "");
   const query = $("#existing-keyword").value;
   const numberQuery = query.normalize("NFKC").split(/\s+/).map(numberKey).join(" ");
@@ -1406,7 +1678,7 @@ function renderExistingVideos() {
       existingVideos.length ? "没有匹配的番号。" :
       existingVideoCount > 0 ? `已扫描到 ${existingVideoCount} 个视频文件，但未能从文件名或所在文件夹识别番号。` : "暂未找到本地视频。");
     row.append(cell);
-    body.append(row);
+    body.replaceChildren(row);
     return;
   }
   for (const item of visibleVideos) {
@@ -1477,8 +1749,15 @@ function renderExistingVideos() {
       refresh.dataset.path = file.path;
       refresh.dataset.code = item.code;
       updateVideoRefreshButton(refresh, currentVideoRepairStatus(refresh));
-      refresh.addEventListener("click", () => refreshVideoInformation(subscriptionId, item.code, file));
+      refresh.addEventListener("click", () => refreshVideoInformation(refresh, file));
       markers.append(refresh);
+      if (!file.mteam_id) {
+        const bind = makeButton("绑定 ID", "mteam-bind-marker", () => bindVideoMteamId(subscriptionId, item.code, file),
+          "为此本地视频手动绑定 M-Team ID，并排队刷新影片信息。");
+        bind.disabled = videoRefreshStates.get(videoRefreshKey(subscriptionId, file.path))?.state === "pending"
+          || Boolean(activeRepairForVideo(repairJobs, subscriptionId, file.path));
+        markers.append(bind);
+      }
       const subtitlePaths = file.subtitle_paths || [];
       const hasHardlinks = file.hardlink_count > 1;
       if (subtitlePaths.length || file.has_nfo || hasHardlinks) {
@@ -1551,20 +1830,24 @@ function renderExistingVideos() {
       filesCell.append(line);
     }
     row.append(versionsCell, filesCell);
-    body.append(row);
+    rows.append(row);
   }
+  const scrollTop = window.scrollY;
+  body.replaceChildren(rows);
+  if (preserveScroll && window.scrollY !== scrollTop) window.scrollTo({ top: scrollTop, behavior: "instant" });
 }
 
 async function loadExistingVideos(subscriptionId, { keepRows = false } = {}) {
   const request = ++existingVideosRequest;
-  if (!keepRows || existingForId !== subscriptionId) {
+  const preserveRows = keepRows && existingForId === subscriptionId;
+  if (!preserveRows) {
     existingVideos = [];
     existingVideoCount = 0;
   }
   existingForId = subscriptionId;
   existingVideosLoading = true;
   existingVideosError = "";
-  renderExistingVideos();
+  if (!preserveRows) renderExistingVideos();
   try {
     const result = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos`);
     if (selectedSubscriptionId !== subscriptionId || request !== existingVideosRequest) return;
@@ -1579,12 +1862,12 @@ async function loadExistingVideos(subscriptionId, { keepRows = false } = {}) {
       }
     }
     existingVideosLoading = false;
-    renderExistingVideos();
+    renderExistingVideos({ preserveScroll: preserveRows });
   } catch (error) {
     if (selectedSubscriptionId === subscriptionId && request === existingVideosRequest) {
       existingVideosLoading = false;
       existingVideosError = `读取目录失败：${error.message}`;
-      renderExistingVideos();
+      if (!preserveRows || !existingVideos.length) renderExistingVideos();
     }
   }
 }
@@ -1607,15 +1890,14 @@ function renderLogs(entries) {
     select.replaceChildren(new Option("全部类型", ""), ...options.map((value) => new Option(value, value)));
     select.value = category;
   }
-  const keyword = $("#log-keyword").value;
-  const filtering = category || keyword.trim();
-  const matchingEntries = filterLogEntries(scopedEntries, filtering ? (entry) => {
-    const entryCategory = logCategory(entry.event);
-    if (category && entryCategory !== category) return false;
-    return !keyword.trim() || matchesKeywords([
-      entry.subscription || logEventLabel(entry.event), entryCategory, entry.message, formatLogMessage(entry)
-    ], keyword);
-  } : null);
+  const keyword = $("#log-keyword").value.trim();
+  const filtering = category || keyword;
+  const matchesKeyword = keyword ? (entry) => matchesKeywords([
+    entry.subscription, entry.event, logEventLabel(entry.event), logCategory(entry.event),
+    entry.message, formatLogMessage(entry)
+  ], keyword) : null;
+  const matchesCategory = category ? (entry) => logCategory(entry.event) === category : null;
+  const matchingEntries = filterLogEntries(scopedEntries, matchesKeyword, matchesCategory);
   const entriesToRender = compactLogStages(uniqueRoundSeparators(matchingEntries));
   $("#log-count").textContent = `${entriesToRender.filter((entry) => entry.event !== "run_separator").length} 条`;
   if (!entriesToRender.length) {
@@ -1633,9 +1915,11 @@ function renderLogs(entries) {
       row.className = "log-entry separator";
       const label = document.createElement("span");
       label.textContent = entry.message;
+      label.title = entry.message;
       row.append(label);
-      if (entry.round_id && !copyButtons.has(`${entry.round_id}:${entry.message.includes("开始") ? "start" : "end"}`)) {
-        copyButtons.add(`${entry.round_id}:${entry.message.includes("开始") ? "start" : "end"}`);
+      const copyKey = `${entry.round_id}:${logSeparatorPhase(entry)}`;
+      if (entry.round_id && !copyButtons.has(copyKey)) {
+        copyButtons.add(copyKey);
         row.append(makeButton("复制本轮", "text-button log-copy-round", () => copyLogRound(entry.id, entry.round_id, scopedEntries), "复制本轮日志"));
       }
       list.append(row);
@@ -1698,7 +1982,6 @@ async function loadOlderLogs() {
   olderLogsLoading = true;
   const status = $("#log-history-status");
   status.textContent = "正在加载更早日志…";
-  const list = $("#log-list");
   try {
     const beforeId = Math.min(...logEntries.map((entry) => Number(entry.id) || Infinity));
     const params = logFilterParams();
@@ -1724,19 +2007,45 @@ async function loadOlderLogs() {
   }
 }
 
+function logsScrollWithPage() {
+  return !$("#log-section").classList.contains("is-fullscreen");
+}
+
 function scheduleLogViewportFill() {
   if (logViewportFillScheduled) return;
   logViewportFillScheduled = true;
   requestAnimationFrame(() => {
     logViewportFillScheduled = false;
+    if (!hasOlderLogs || olderLogsLoading || $("#log-section").hidden) return;
     const list = $("#log-list");
-    if (list.clientHeight && list.scrollHeight <= list.clientHeight + 48 && hasOlderLogs) {
+    if (logsScrollWithPage()) {
+      const bottom = $("#log-history-status").getBoundingClientRect().bottom;
+      if (bottom > 0 && bottom <= window.innerHeight + 96) void loadOlderLogs();
+    } else if (list.clientHeight && list.scrollHeight <= list.clientHeight + 48) {
       void loadOlderLogs();
     }
   });
 }
 
+const mobileSidebar = $(".sidebar");
+function updateMobileSidebarHeight() {
+  if (!mobileLayout.matches) return;
+  const height = mobileSidebar.getBoundingClientRect().height;
+  document.documentElement.style.setProperty("--mobile-sidebar-height", `${height}px`);
+}
+updateMobileSidebarHeight();
+if (typeof ResizeObserver === "function") new ResizeObserver(updateMobileSidebarHeight).observe(mobileSidebar);
+mobileLayout.addEventListener("change", () => {
+  updateMobileSidebarHeight();
+  scheduleLogViewportFill();
+});
+window.addEventListener("scroll", () => {
+  if (logsScrollWithPage() && hasOlderLogs) scheduleLogViewportFill();
+}, { passive: true });
+window.addEventListener("resize", scheduleLogViewportFill);
+
 $("#log-list").addEventListener("scroll", () => {
+  if (logsScrollWithPage()) return;
   const list = $("#log-list");
   if (list.scrollTop + list.clientHeight >= list.scrollHeight - 96) {
     void loadOlderLogs();
@@ -1810,6 +2119,7 @@ const LOG_EVENT_LABELS = {
   existing_task_directory_missing: "任务校验", request_interrupted: "已中断",
   scheduler_error: "后台服务", scheduler_recovered: "后台服务", state_error: "状态错误",
   downloader_location_changed: "下载器", duplicate_task_recheck: "下载器", duplicate_task_paused_missing: "下载器",
+  check_queue_cancelled: "取消检查", repair_cancelled: "取消修复",
   repair_queued: "修复排队", repair_started: "开始修复", repair_cooldown_check: "修复状态", repair_retry_waiting: "修复等待", repair_scan_started: "本地扫描", repair_scan_completed: "本地扫描", repair_matching_started: "ID 核对", repair_matching_completed: "ID 核对", repair_detail_started: "读取详情", repair_detail_completed: "保存详情", repair_subtitle_check: "字幕检查", repair_file_completed: "文件修复", repair_progress: "修复进度", repair_completed: "修复完成", repair_failed: "修复失败", repair_file_failed: "文件修复", repair_id_corrected: "ID 修正", repair_subtitle: "字幕修复", repair_downloader_failed: "ID 核对",
   run_separator: "检查轮次", status: "状态"
 };
@@ -1837,7 +2147,7 @@ function logCategory(event) {
   if (/^retry_|^waiting_retry$|rate_limited/.test(event)) return "等待";
   if (/^scheduler_|state_error/.test(event)) return "系统";
   if (event === "release") return "资源";
-  if (["started", "completed", "failed", "queued", "subscription_started", "subscription_completed", "subscription_failed", "request_interrupted"].includes(event)) return "检查";
+  if (["started", "completed", "failed", "queued", "check_queue_cancelled", "subscription_started", "subscription_completed", "subscription_failed", "request_interrupted"].includes(event)) return "检查";
   return "状态";
 }
 
@@ -1927,7 +2237,7 @@ function uniqueRoundSeparators(entries) {
   const seen = new Set();
   return entries.filter((entry) => {
     if (entry.event !== "run_separator" || !entry.round_id) return true;
-    const phase = entry.message.includes("开始") ? "start" : "end";
+    const phase = logSeparatorPhase(entry);
     const key = `${entry.round_id}:${phase}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -2006,6 +2316,18 @@ async function clearLogs() {
   }
 }
 
+function formatDownloadSpeed(bytesPerSecond) {
+  let speed = Number(bytesPerSecond);
+  if (!Number.isFinite(speed) || speed < 0) speed = 0;
+  const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+  let unit = 0;
+  while (speed >= 1024 && unit < units.length - 1) {
+    speed /= 1024;
+    unit += 1;
+  }
+  return `${unit ? speed.toFixed(1) : Math.round(speed)} ${units[unit]}`;
+}
+
 function renderActivity() {
   const body = $("#activity-body");
   body.replaceChildren();
@@ -2043,6 +2365,13 @@ function renderActivity() {
     const label = document.createElement("div");
     label.className = "progress-label";
     label.textContent = item.state === "completed" ? "完成" : `${Math.round(item.progress || 0)}%`;
+    if (!["completed", "failed"].includes(item.state) && item.download_speed != null) {
+      const speed = document.createElement("span");
+      speed.className = "activity-download-speed";
+      speed.textContent = formatDownloadSpeed(item.download_speed);
+      speed.title = "下载速度";
+      label.append(speed);
+    }
     const bar = document.createElement("progress");
     bar.max = 100;
     bar.value = item.progress || 0;
@@ -2060,19 +2389,27 @@ function renderStatus(status) {
   const state = $("#scheduler-state");
   const nextScan = $("#next-scan-time");
   const waitingRetry = status.state === "waiting_retry";
-  const running = status.state === "running" || status.state === "queued" || waitingRetry;
-  state.dataset.state = running ? "running" : status.state || "idle";
+  const running = status.state === "running" || waitingRetry;
+  const repair = repairJobs.find((job) => job.state === "running");
+  const queuedCount = Number(status.task_queue_count ?? status.queued_count) || 0;
+  state.dataset.state = running || repair || queuedCount ? "running" : status.state || "idle";
   if (waitingRetry) {
     const seconds = Math.max(0, Math.ceil(Number(status.retry_at || 0) - Date.now() / 1000));
     state.dataset.state = "waiting_retry";
     state.lastElementChild.textContent = status.stop_requested ? "正在停止检查" : `限流重试 ${formatCountdown(seconds)}`;
+  } else if (running) {
+    state.lastElementChild.textContent = status.stop_requested ? "正在停止检查" : "正在检查";
+  } else if (repair) {
+    const repairWaiting = repair.phase === "waiting_retry";
+    state.dataset.state = repairWaiting ? "waiting_retry" : "running";
+    state.lastElementChild.textContent = repairWaiting ? "修复等待限流恢复" : "正在修复数据";
   } else {
-    state.lastElementChild.textContent = status.stop_requested ? "正在停止检查" : running ? "正在检查" : status.state === "stopped" ? "检查已停止" : status.state === "failed" ? "检查失败" : "后台待命";
+    state.lastElementChild.textContent = queuedCount ? "后台任务排队中" : status.state === "stopped" ? "检查已停止" : status.state === "failed" ? "检查失败" : "后台待命";
   }
-  if (running) {
-    nextScan.textContent = Number(status.queued_count) > 0 ? `另有 ${status.queued_count} 项检查排队` : "";
-  } else if (Number(status.queued_count) > 0) {
-    nextScan.textContent = `${status.queued_count} 项检查排队`;
+  if (queuedCount) {
+    nextScan.textContent = `${running || repair ? "另有 " : ""}${queuedCount} 项任务排队`;
+  } else if (running || repair) {
+    nextScan.textContent = "";
   } else if (!status.auto_scan) {
     nextScan.textContent = "定时检查未启用";
   } else if (Number(status.next_scan_at) > 0) {
@@ -2097,32 +2434,288 @@ function renderScanButtons() {
   const selected = $("#selected-scan");
   const selectedHelp = selected.dataset.help || selected.title;
   selected.dataset.help = selectedHelp;
-  const retrying = currentStatus.state === "waiting_retry";
+  const checkBusy = ["running", "queued", "waiting_retry"].includes(currentStatus.state) || Number(currentStatus.queued_count) > 0;
+  const hasWork = checkBusy || Number(currentStatus.task_queue_count) > 0 || repairJobs.some((job) => ["queued", "running"].includes(job.state));
   const canStop = ["running", "waiting_retry"].includes(currentStatus.state) && Boolean(currentStatus.run_id);
   const stopRequested = Boolean(currentStatus.stop_requested);
-  const retryLabel = retrying ? `M-Team 冷却中，${formatCountdown(Math.max(0, Math.ceil(Number(currentStatus.retry_at || 0) - Date.now() / 1000)))} 后自动重试` : "";
-  sidebar.disabled = busy && (!canStop || stopRequested);
-  sidebar.textContent = canStop && !stopRequested ? "■" : busy ? "…" : "↻";
-  sidebar.title = stopRequested ? "停止请求已提交，当前操作完成后将停止" : canStop ? "停止本轮检查" : busy ? "检查任务排队中" : "立即检查";
+  const submittingGlobal = submittingChecks.has("");
+  sidebar.disabled = submittingGlobal || (checkBusy && (!canStop || stopRequested));
+  sidebar.textContent = canStop && !stopRequested ? "■" : checkBusy || submittingGlobal ? "…" : "↻";
+  sidebar.title = stopRequested ? "停止请求已提交，当前操作完成后将停止" : canStop ? "停止本轮检查" : checkBusy ? "检查任务排队中" : "立即检查";
   sidebar.setAttribute("aria-label", sidebar.title);
-  sidebar.setAttribute("aria-busy", String(busy && !canStop));
+  sidebar.setAttribute("aria-busy", String(submittingGlobal));
   sidebar.classList.toggle("is-stop-action", canStop && !stopRequested);
-  selected.disabled = busy;
-  selected.textContent = retrying ? "等待限流结束" : busy ? "检查中…" : "立即检查";
-  selected.title = [retryLabel || (busy ? "检查中，请在下方日志查看进度。" : ""), selectedHelp].filter(Boolean).join("\n\n");
-  selected.setAttribute("aria-label", retrying ? "等待限流结束" : busy ? "检查中" : "立即检查");
-  selected.setAttribute("aria-busy", String(busy));
+  const submittingSelected = Boolean(selectedSubscriptionId && submittingChecks.has(selectedSubscriptionId));
+  const action = hasWork ? "加入检查队列" : "立即检查";
+  selected.disabled = !selectedSubscriptionId || submittingSelected;
+  selected.textContent = submittingSelected ? "正在提交…" : action;
+  selected.title = [hasWork ? "当前任务结束后执行检查。" : "", selectedHelp].filter(Boolean).join("\n\n");
+  selected.setAttribute("aria-label", selected.textContent);
+  selected.setAttribute("aria-busy", String(submittingSelected));
   for (const button of document.querySelectorAll(".quick-check")) {
-    button.disabled = busy;
-    button.textContent = busy ? "…" : "↻";
-    button.title = retryLabel || (busy ? "检查任务运行中" : button.dataset.defaultTitle);
+    button.disabled = submittingChecks.has(button.closest(".subscription-nav-row").dataset.subscriptionId);
+    button.textContent = button.disabled ? "…" : "↻";
+    button.title = hasWork ? "将此订阅加入检查队列" : button.dataset.defaultTitle;
     button.setAttribute("aria-label", button.title);
   }
   const mobileCheck = $("#mobile-subscription-check");
-  mobileCheck.disabled = busy || !selectedSubscriptionId;
-  mobileCheck.title = retryLabel || (busy ? "检查任务运行中" : selectedSubscriptionId ? "立即检查所选订阅" : "请先选择订阅");
+  mobileCheck.disabled = submittingSelected || !selectedSubscriptionId;
+  mobileCheck.title = selectedSubscriptionId ? `${action}（所选订阅）` : "请先选择订阅";
   mobileCheck.setAttribute("aria-label", mobileCheck.title);
   $("#mobile-subscription-edit").disabled = !subscriptions.some((item) => item.id === selectedSubscriptionId);
+}
+
+function showTaskQueueNotice(message, error = false) {
+  const notice = $("#task-queue-notice");
+  notice.textContent = message;
+  notice.hidden = !message;
+  notice.classList.toggle("error", error);
+}
+
+function taskQueueDuration(startedAt, endedAt) {
+  const elapsed = endedAt - Date.parse(startedAt);
+  return Number.isFinite(elapsed) && elapsed >= 0 ? formatCountdown(Math.floor(elapsed / 1000)) : "";
+}
+
+function taskQueueRow(task, sortable = false) {
+  const row = document.createElement("li");
+  row.className = "task-queue-row";
+  if (sortable) row.dataset.sortTaskId = task.id;
+  const details = document.createElement("div");
+  details.className = "task-queue-details";
+  const heading = document.createElement("strong");
+  const scope = task.type === "check" ? (task.trigger === "scheduled" ? "定时检查" : task.scope === "all" ? "全局检查" : "订阅检查")
+    : task.scope === "file" ? "单文件修复" : "整订阅修复";
+  const title = [scope, task.performer, task.scope === "file" ? task.code : ""].filter(Boolean).join(" · ");
+  const icon = document.createElement("span");
+  icon.className = "task-queue-kind-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = task.type === "check" ? "↻" : "⚙︎";
+  heading.append(icon, title);
+  details.append(heading);
+  if (sortable) {
+    const handle = document.createElement("button");
+    handle.type = "button";
+    handle.className = "task-queue-drag-handle";
+    handle.textContent = "⠿";
+    handle.title = "拖拽排序或按上下方向键移动";
+    handle.setAttribute("aria-label", `调整顺序：${title}${task.filename ? ` · ${task.filename}` : ""}`);
+    handle.disabled = Boolean(cancellingQueueTask) || savingTaskQueueOrder;
+    handle.addEventListener("pointerdown", startTaskQueueDrag);
+    handle.addEventListener("pointermove", moveTaskQueueDrag);
+    handle.addEventListener("pointerup", (event) => finishTaskQueueDrag(event, true));
+    handle.addEventListener("pointercancel", (event) => finishTaskQueueDrag(event, false));
+    handle.addEventListener("lostpointercapture", (event) => finishTaskQueueDrag(event, false));
+    handle.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      const index = taskQueue.items.filter((item) => item.can_sort).findIndex((item) => item.id === task.id);
+      void moveQueuedTask(task.id, index + (event.key === "ArrowUp" ? -1 : 1));
+    });
+    row.append(handle);
+  }
+  if (task.filename) {
+    const filename = document.createElement("span");
+    filename.textContent = task.filename;
+    details.append(filename);
+  }
+  const status = document.createElement("span");
+  const states = { queued: "等待执行", running: "正在执行", waiting_retry: "限流等待", resuming: "等待继续修复" };
+  if (task.state === "resuming") status.title = "修复曾中断，轮到此任务时将沿用已保存的进度。";
+  const timestamp = task.completed_at || task.queued_at || task.started_at;
+  const date = new Date(timestamp);
+  const time = Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+  status.textContent = task.state === "completed" ? (time ? `完成于 ${time}` : "已完成")
+    : [states[task.state], time && `${task.queued_at ? "入队" : "开始"} ${time}`].filter(Boolean).join(" · ");
+  if (task.state === "completed") {
+    const duration = taskQueueDuration(task.started_at, Date.parse(task.completed_at));
+    if (duration) {
+      const elapsed = document.createElement("span");
+      elapsed.className = "task-queue-duration";
+      elapsed.textContent = `耗时 ${duration}`;
+      status.append(elapsed);
+    }
+  } else if (["running", "waiting_retry"].includes(task.state) && Number.isFinite(Date.parse(task.started_at))) {
+    const elapsed = document.createElement("span");
+    elapsed.className = "task-queue-duration";
+    elapsed.dataset.taskStartedAt = task.started_at;
+    const duration = taskQueueDuration(task.started_at, Date.now());
+    if (duration) elapsed.textContent = `已运行 ${duration}`;
+    status.append(elapsed);
+  }
+  details.append(status);
+  row.append(details);
+  if (task.can_cancel) {
+    const cancel = makeButton(task.id === cancellingQueueTask ? "正在取消…" : "取消", "secondary",
+      () => void cancelQueuedTask(task.id), `取消${title}${task.filename ? ` · ${task.filename}` : ""}`);
+    cancel.disabled = Boolean(cancellingQueueTask) || savingTaskQueueOrder;
+    row.append(cancel);
+  }
+  return row;
+}
+
+function renderTaskQueue() {
+  const active = taskQueue?.active || [];
+  const pending = taskQueue?.items || [];
+  $("#active-task-section").hidden = !active.length;
+  $("#active-task-list").replaceChildren(...active.map((task) => taskQueueRow(task)));
+  $("#pending-task-count").textContent = taskQueue ? `${pending.length} 项` : "";
+  const empty = $("#task-queue-empty");
+  empty.hidden = Boolean(pending.length);
+  empty.textContent = taskQueue ? "暂无待执行任务。" : "正在读取任务队列…";
+  const pendingList = $("#pending-task-list");
+  const focusedId = document.activeElement?.matches(".task-queue-drag-handle")
+    ? document.activeElement.closest("[data-sort-task-id]").dataset.sortTaskId : "";
+  const sortable = pending.filter((task) => task.can_sort).length > 1;
+  pendingList.replaceChildren(...pending.map((task) => taskQueueRow(task, sortable && task.can_sort)));
+  if (focusedId) focusTaskQueueHandle(focusedId);
+  const completed = taskQueue?.completed || [];
+  $("#completed-task-count").textContent = taskQueue ? `${completed.length} 项` : "";
+  $("#completed-task-empty").hidden = !taskQueue || Boolean(completed.length);
+  $("#completed-task-list").replaceChildren(...completed.map((task) => taskQueueRow(task)));
+}
+
+function focusTaskQueueHandle(id) {
+  const handle = [...$("#pending-task-list").querySelectorAll("[data-sort-task-id]")]
+    .find((row) => row.dataset.sortTaskId === id)?.querySelector(".task-queue-drag-handle");
+  (handle || $("#task-queue-close")).focus({ preventScroll: true });
+}
+
+function startTaskQueueDrag(event) {
+  if (event.button !== 0 || taskQueueDrag || savingTaskQueueOrder || cancellingQueueTask) return;
+  const handle = event.currentTarget;
+  const row = handle.closest("[data-sort-task-id]");
+  const rows = [...$("#pending-task-list").querySelectorAll("[data-sort-task-id]")];
+  const index = rows.indexOf(row);
+  taskQueueDrag = { pointerId: event.pointerId, row, rows, index, target: index, startY: event.clientY, y: event.clientY, frame: null };
+  handle.setPointerCapture(event.pointerId);
+}
+
+function moveTaskQueueDrag(event) {
+  const drag = taskQueueDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  drag.y = event.clientY;
+  if (drag.frame === null && Math.abs(drag.y - drag.startY) >= 5) {
+    drag.row.classList.add("dragging");
+    drag.frame = requestAnimationFrame(updateTaskQueueDrag);
+  }
+}
+
+function updateTaskQueueDrag() {
+  const drag = taskQueueDrag;
+  if (!drag) return;
+  const bounds = taskQueueContent.getBoundingClientRect();
+  if (drag.y < bounds.top + 36) taskQueueContent.scrollTop -= 10;
+  else if (drag.y > bounds.bottom - 36) taskQueueContent.scrollTop += 10;
+  const target = drag.rows.filter((row) => {
+    if (row === drag.row) return false;
+    const rect = row.getBoundingClientRect();
+    return drag.y > rect.top + rect.height / 2;
+  }).length;
+  if (target !== drag.target) {
+    drag.rows[drag.target].classList.remove("drop-before", "drop-after");
+    if (target !== drag.index) drag.rows[target].classList.add(target < drag.index ? "drop-before" : "drop-after");
+    drag.target = target;
+  }
+  drag.frame = requestAnimationFrame(updateTaskQueueDrag);
+}
+
+function finishTaskQueueDrag(event, commit) {
+  const drag = taskQueueDrag;
+  if (!drag || (event && drag.pointerId !== event.pointerId)) return;
+  if (commit && drag.frame !== null) {
+    cancelAnimationFrame(drag.frame);
+    drag.y = event.clientY;
+    updateTaskQueueDrag();
+  }
+  cancelAnimationFrame(drag.frame);
+  drag.row.classList.remove("dragging");
+  drag.rows[drag.target].classList.remove("drop-before", "drop-after");
+  taskQueueDrag = null;
+  if (commit && drag.target !== drag.index) void moveQueuedTask(drag.row.dataset.sortTaskId, drag.target);
+  else void refreshTaskQueue();
+}
+
+async function moveQueuedTask(id, target) {
+  if (taskQueueDrag || savingTaskQueueOrder || cancellingQueueTask || !taskQueue) return;
+  const previous = taskQueue.items;
+  const items = previous.filter((item) => item.can_sort);
+  const index = items.findIndex((item) => item.id === id);
+  if (index < 0 || index === target || target < 0 || target >= items.length) return;
+  const restoreFocus = document.activeElement?.matches(".task-queue-drag-handle");
+  const [task] = items.splice(index, 1);
+  items.splice(target, 0, task);
+  let sortedIndex = 0;
+  taskQueue.items = previous.map((item) => item.can_sort ? items[sortedIndex++] : item);
+  savingTaskQueueOrder = true;
+  showTaskQueueNotice("");
+  renderTaskQueue();
+  try {
+    await api("/api/task-queue/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ order: items.map((item) => item.id) }),
+    });
+    showTaskQueueNotice("任务顺序已保存。");
+  } catch (error) {
+    taskQueue.items = previous;
+    showTaskQueueNotice(error.message, true);
+  } finally {
+    savingTaskQueueOrder = false;
+    renderTaskQueue();
+    if (restoreFocus && taskQueueDialog.open) focusTaskQueueHandle(id);
+    void refreshTaskQueue(true);
+  }
+}
+
+async function refreshTaskQueue(force = false) {
+  if (!taskQueueDialog.open || taskQueueDrag || savingTaskQueueOrder || (!force && loadingTaskQueue)) return;
+  const request = ++taskQueueRequest;
+  loadingTaskQueue = true;
+  try {
+    const next = await api("/api/task-queue");
+    if (request !== taskQueueRequest || !taskQueueDialog.open || taskQueueDrag || savingTaskQueueOrder) return;
+    if (JSON.stringify(next) !== JSON.stringify(taskQueue)) {
+      taskQueue = next;
+      renderTaskQueue();
+    }
+  } catch (error) {
+    if (request === taskQueueRequest && taskQueueDialog.open) showTaskQueueNotice(error.message, true);
+  } finally {
+    if (request === taskQueueRequest) loadingTaskQueue = false;
+  }
+}
+
+async function cancelQueuedTask(id) {
+  if (cancellingQueueTask || savingTaskQueueOrder || taskQueueDrag) return;
+  cancellingQueueTask = id;
+  showTaskQueueNotice("");
+  $("#task-queue-close").focus();
+  renderTaskQueue();
+  try {
+    const result = await api(`/api/task-queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+    taskStateRevision++;
+    if (taskQueue) taskQueue.items = taskQueue.items.filter((task) => task.id !== id);
+    renderStatus(result.status);
+    const jobs = result.job ? [...repairJobs.filter((job) => job.job_id !== id), result.job] : repairJobs;
+    renderDataRepairStatus(jobs);
+    showTaskQueueNotice(result.message);
+  } catch (error) {
+    showTaskQueueNotice(error.message, true);
+  } finally {
+    cancellingQueueTask = "";
+    renderTaskQueue();
+    void refreshTaskQueue(true);
+  }
+}
+
+function acceptQueuedRepair(job) {
+  taskStateRevision++;
+  awaitedRepairJobs.add(job.job_id);
+  renderDataRepairStatus([...repairJobs.filter((item) => item.job_id !== job.job_id), job]);
+  void refresh();
 }
 
 async function refreshSubscriptions() {
@@ -2151,13 +2744,16 @@ async function refreshSubscriptions() {
 }
 
 async function refresh() {
+  if (taskQueueDialog.open) void refreshTaskQueue();
   void refreshSubscriptions();
   void refreshDownloadActivity();
-  if (activeView === "actresses" && !actressEditorIsActive() && Date.now() - lastActressesRefresh >= 60000) {
-    void loadActresses();
+  if (activeView === "actresses" && actressPagesLoaded <= 1 && !actressLoadError && !actressSearchTimer
+    && !actressEditorIsActive() && Date.now() - lastActressesRefresh >= 60000) {
+    void loadActresses({ background: true });
   }
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const revision = taskStateRevision;
   try {
     const initialLogParams = logFilterParams();
     initialLogParams.set("limit", String(LOG_PAGE_SIZE));
@@ -2182,17 +2778,19 @@ async function refresh() {
       if (hasOlderLogs) $("#log-history-status").textContent = "向下滚动到底部自动加载更早日志";
       else if (!logEntries.length) $("#log-history-status").textContent = "已加载全部符合条件的日志";
     }
-    renderStatus(status);
-    renderDataRepairStatus(repairs);
-    if (selectedSubscriptionId && ["completed", "failed", "stopped"].includes(status.state) && ["running", "queued", "waiting_retry"].includes(lastStatusState)) {
-      loadExistingVideos(selectedSubscriptionId);
+    if (revision === taskStateRevision) {
+      renderStatus(status);
+      renderDataRepairStatus(repairs);
+      if (selectedSubscriptionId && ["completed", "failed", "stopped"].includes(status.state) && ["running", "queued", "waiting_retry"].includes(lastStatusState)) {
+        loadExistingVideos(selectedSubscriptionId, { keepRows: true });
+      }
+      lastStatusState = status.state;
     }
-    lastStatusState = status.state;
-    busy = ["running", "queued", "waiting_retry"].includes(status.state) || Number(status.queued_count) > 0;
-    renderScanButtons();
   } catch (error) {
-    $("#scheduler-state").dataset.state = "failed";
-    $("#scheduler-state").lastElementChild.textContent = "连接异常";
+    if (revision === taskStateRevision) {
+      $("#scheduler-state").dataset.state = "failed";
+      $("#scheduler-state").lastElementChild.textContent = "连接异常";
+    }
   } finally {
     refreshInFlight = false;
   }
@@ -2216,18 +2814,10 @@ function renderDataRepairStatus(jobs) {
   const previouslyActive = new Set(repairJobs.filter((job) => ["queued", "running"].includes(job.state)).map((job) => job.job_id));
   repairJobs = jobs || [];
   const button = $("#selected-repair-data");
-  const allActive = repairJobs.filter((job) => ["queued", "running"].includes(job.state));
   const active = repairJobs.filter((job) => job.subscription_id === selectedSubscriptionId && ["queued", "running"].includes(job.state));
   const repairCooldown = repairJobs.find((job) => ["queued", "running"].includes(job.state) && job.phase === "waiting_retry");
   renderRetryCountdown(repairCooldown);
-  if (allActive.length && !["running", "waiting_retry"].includes(currentStatus.state)) {
-    const state = $("#scheduler-state");
-    state.dataset.state = repairCooldown ? "waiting_retry" : "running";
-    state.lastElementChild.textContent = repairCooldown ? "修复等待限流恢复" : "正在修复数据";
-    $("#next-scan-time").textContent = "";
-  } else {
-    renderStatus(currentStatus);
-  }
+  renderStatus(currentStatus);
   button.disabled = active.length > 0;
   const current = active[0];
   if (current) {
@@ -2243,10 +2833,14 @@ function renderDataRepairStatus(jobs) {
   button.setAttribute("aria-live", "polite");
   let reloadSelected = false;
   for (const job of repairJobs) {
-    if (!["completed", "failed"].includes(job.state)) continue;
+    if (!["completed", "failed", "cancelled"].includes(job.state)) continue;
     const awaited = awaitedRepairJobs.has(job.job_id);
     if (!awaited && !previouslyActive.has(job.job_id)) continue;
     awaitedRepairJobs.delete(job.job_id);
+    if (job.state === "cancelled") {
+      if (job.path) videoRefreshStates.delete(videoRefreshKey(job.subscription_id, job.path));
+      continue;
+    }
     videoFileInfoRequests.clear();
     videoSubtitleRequests.clear();
     if (job.path) {
@@ -2267,6 +2861,7 @@ function renderDataRepairStatus(jobs) {
       updateVideoRefreshButton(refresh, currentVideoRepairStatus(refresh));
     }
   }
+  renderScanButtons();
   if (reloadSelected) loadExistingVideos(selectedSubscriptionId, { keepRows: true });
 }
 
@@ -2294,15 +2889,17 @@ function openSubscription(item = null, initialPerformer = "") {
   $("#dialog-title").textContent = item ? "编辑订阅" : "新建订阅";
   $("#performer").value = item?.performer || initialPerformer;
   searchKeywords = Array.isArray(item?.search_keywords)
-    ? item.search_keywords.map((value) => String(value || "").trim()).filter(Boolean)
-    : item?.search_keyword ? [String(item.search_keyword).trim()] : [];
-  const legacyKeyword = String(item?.keywords || "").trim();
-  if (item && !searchKeywords.length) searchKeywords = [[item.performer, legacyKeyword || "ltx"].filter(Boolean).join(" ")];
-  $("#search-keyword").value = item ? "" : (initialPerformer ? `${initialPerformer} ltx` : "");
+    ? item.search_keywords.map(stripLegacyLtxSuffix).filter(Boolean)
+    : item?.search_keyword ? [stripLegacyLtxSuffix(item.search_keyword)].filter(Boolean) : [];
+  const legacyKeyword = stripLegacyLtxSuffix(item?.keywords);
+  if (item && !searchKeywords.length) searchKeywords = [[item.performer, legacyKeyword].filter(Boolean).join(" ")];
+  $("#search-keyword").value = item ? "" : initialPerformer;
   $("#search-keyword").dataset.autoGenerated = String(!item);
   renderSearchKeywordTags();
   $("#download-dir").value = item?.download_dir || "";
   $("#exclude-non-chinese").checked = item?.exclude_non_chinese !== false;
+  $("#uncensored-only").checked = item?.uncensored_only !== false;
+  $("#skip-new-downloads").checked = Boolean(item?.skip_new_downloads);
   $("#wash-enabled").checked = item?.wash_enabled !== false;
   blacklistNumbers = [...(item?.blacklist || [])];
   renderBlacklistTags();
@@ -2321,11 +2918,13 @@ async function saveSubscription(event) {
       if (!keywordsToSave.includes(keyword)) keywordsToSave.push(keyword);
     }
   }
-  if (!keywordsToSave.length) keywordsToSave.push(`${performer} ltx`);
+  if (!keywordsToSave.length) keywordsToSave.push(performer);
   const payload = {
     performer, search_keywords: keywordsToSave,
     download_dir: $("#download-dir").value.trim(), wash_enabled: $("#wash-enabled").checked,
     exclude_non_chinese: $("#exclude-non-chinese").checked,
+    uncensored_only: $("#uncensored-only").checked,
+    skip_new_downloads: $("#skip-new-downloads").checked,
     blacklist: [...blacklistNumbers]
   };
   const button = $("#submit-subscription");
@@ -2380,23 +2979,20 @@ async function removeSubscription(item) {
 }
 
 async function runScan(subscriptionId = "") {
-  if (busy) {
-    toast("已有检查任务正在运行");
-    return;
-  }
-  busy = true;
+  if (submittingChecks.has(subscriptionId)) return;
+  submittingChecks.add(subscriptionId);
   renderScanButtons();
-  toast("正在提交检查请求…");
   try {
-    await api(subscriptionId ? `/api/subscriptions/${encodeURIComponent(subscriptionId)}/scan` : "/api/scan", {
+    const result = await api(subscriptionId ? `/api/subscriptions/${encodeURIComponent(subscriptionId)}/scan` : "/api/scan", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({})
     });
-    toast("检查任务已加入队列");
+    toast(result.message);
     await refresh();
   } catch (error) {
     toast(error.message, true);
-    busy = false;
+  } finally {
+    submittingChecks.delete(subscriptionId);
     renderScanButtons();
   }
 }
@@ -2428,6 +3024,21 @@ function renderAzureSettings(settings) {
   $("#clear-azure-key").disabled = !configured;
 }
 
+function renderPosterWatermarkPreview() {
+  for (const kind of ["language", "resolution", "year"]) {
+    const badge = $(`#poster-preview-${kind}-badge`);
+    const example = $(`#poster-preview-${kind}`);
+    const position = $(`#poster-${kind}-watermark-position`).value || "top_left";
+    badge.hidden = !$(`#poster-${kind}-watermark`).checked;
+    if (example) {
+      for (const image of badge.querySelectorAll("[data-preview-label]")) {
+        image.hidden = image.dataset.previewLabel !== example.value;
+      }
+    }
+    $(`#poster-preview-${position}`).append(badge);
+  }
+}
+
 async function loadSettings() {
   const settings = await api("/api/settings");
   const client = settings.downloader;
@@ -2439,9 +3050,15 @@ async function loadSettings() {
   $("#client-password").value = "";
   pathMappings = (client.path_mappings || []).map((mapping) => ({ local: mapping.local, remote: mapping.remote }));
   $("#local-multi-disk-wash").checked = Boolean(settings.local_multi_disk_wash);
+  $("#repair-use-api-cache").checked = Boolean(settings.repair_use_api_cache);
   $("#cleanup-orphan-sidecars").checked = Boolean(settings.cleanup_orphan_sidecars);
   $("#poster-language-watermark").checked = settings.poster_language_watermark !== false;
   $("#poster-resolution-watermark").checked = settings.poster_resolution_watermark !== false;
+  $("#poster-year-watermark").checked = settings.poster_year_watermark !== false;
+  $("#poster-language-watermark-position").value = settings.poster_language_watermark_position || settings.poster_watermark_position || "top_left";
+  $("#poster-resolution-watermark-position").value = settings.poster_resolution_watermark_position || settings.poster_watermark_position || "top_left";
+  $("#poster-year-watermark-position").value = settings.poster_year_watermark_position || settings.poster_watermark_position || "top_left";
+  renderPosterWatermarkPreview();
   $("#subtitle-collection-dir").value = settings.subtitle_collection_dir || "";
   renderAzureSettings(settings);
   $("#debug-mode").checked = Boolean(settings.debug_mode);
@@ -2449,6 +3066,9 @@ async function loadSettings() {
   renderPathMappings();
   $("#downloader-state").textContent = client.url ? "已配置" : "未配置";
   $("#auto-scan").checked = settings.auto_scan;
+  $("#freeleech-only").checked = Boolean(settings.freeleech_only);
+  uncensoredKeywords = Array.isArray(settings.uncensored_keywords) ? [...settings.uncensored_keywords] : ["LTX"];
+  renderUncensoredKeywordTags();
   $("#poll-interval").value = settings.poll_interval_minutes;
   $("#mteam-request-interval").value = settings.mteam_request_interval_seconds;
   renderPage();
@@ -2515,6 +3135,8 @@ function renderPathMappings() {
 async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) {
   const buttons = [$("#save-settings"), $("#save-settings-footer")].filter(Boolean);
   for (const button of buttons) button.disabled = true;
+  const pendingUncensoredKeywords = $("#uncensored-keyword").value
+    .split(/[，,]/).map((value) => value.trim()).filter(Boolean);
   const payload = {
     downloader: {
       type: $("#client-type").value, url: $("#client-url").value.trim(),
@@ -2523,10 +3145,17 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     },
     poll_interval_minutes: Number($("#poll-interval").value),
     mteam_request_interval_seconds: Number($("#mteam-request-interval").value), auto_scan: $("#auto-scan").checked,
+    freeleech_only: $("#freeleech-only").checked,
+    uncensored_keywords: [...uncensoredKeywords, ...pendingUncensoredKeywords],
     local_multi_disk_wash: $("#local-multi-disk-wash").checked,
+    repair_use_api_cache: $("#repair-use-api-cache").checked,
     cleanup_orphan_sidecars: $("#cleanup-orphan-sidecars").checked,
     poster_language_watermark: $("#poster-language-watermark").checked,
     poster_resolution_watermark: $("#poster-resolution-watermark").checked,
+    poster_year_watermark: $("#poster-year-watermark").checked,
+    poster_language_watermark_position: $("#poster-language-watermark-position").value,
+    poster_resolution_watermark_position: $("#poster-resolution-watermark-position").value,
+    poster_year_watermark_position: $("#poster-year-watermark-position").value,
     subtitle_collection_dir: $("#subtitle-collection-dir").value.trim(),
     azure_region: $("#azure-region").value.trim(),
     clear_azure_key: clearAzureKey,
@@ -2545,9 +3174,19 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     $("#client-password").value = "";
     pathMappings = (settings.downloader.path_mappings || []).map((mapping) => ({ local: mapping.local, remote: mapping.remote }));
     $("#local-multi-disk-wash").checked = Boolean(settings.local_multi_disk_wash);
+    $("#repair-use-api-cache").checked = Boolean(settings.repair_use_api_cache);
     $("#cleanup-orphan-sidecars").checked = Boolean(settings.cleanup_orphan_sidecars);
+    $("#freeleech-only").checked = Boolean(settings.freeleech_only);
+    uncensoredKeywords = Array.isArray(settings.uncensored_keywords) ? [...settings.uncensored_keywords] : ["LTX"];
+    $("#uncensored-keyword").value = "";
+    renderUncensoredKeywordTags();
     $("#poster-language-watermark").checked = settings.poster_language_watermark !== false;
     $("#poster-resolution-watermark").checked = settings.poster_resolution_watermark !== false;
+    $("#poster-year-watermark").checked = settings.poster_year_watermark !== false;
+    $("#poster-language-watermark-position").value = settings.poster_language_watermark_position || "top_left";
+    $("#poster-resolution-watermark-position").value = settings.poster_resolution_watermark_position || "top_left";
+    $("#poster-year-watermark-position").value = settings.poster_year_watermark_position || "top_left";
+    renderPosterWatermarkPreview();
     $("#subtitle-collection-dir").value = settings.subtitle_collection_dir || "";
     renderAzureSettings(settings);
     $("#debug-mode").checked = Boolean(settings.debug_mode);
@@ -2579,7 +3218,7 @@ form.addEventListener("submit", saveSubscription);
 $("#performer").addEventListener("input", (event) => {
   const searchKeyword = $("#search-keyword");
   if (searchKeyword.dataset.autoGenerated === "true" && searchKeywords.length === 0) {
-    searchKeyword.value = `${event.currentTarget.value.trim()} ltx`.trim();
+    searchKeyword.value = event.currentTarget.value.trim();
   }
 });
 $("#search-keyword").addEventListener("input", (event) => {
@@ -2592,6 +3231,15 @@ $("#search-keyword").addEventListener("keydown", (event) => {
   } else if (event.key === "Backspace" && !event.currentTarget.value && searchKeywords.length) {
     searchKeywords.pop();
     renderSearchKeywordTags();
+  }
+});
+$("#uncensored-keyword").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === "," || event.key === "，") {
+    event.preventDefault();
+    addUncensoredKeywords(event.currentTarget.value);
+  } else if (event.key === "Backspace" && !event.currentTarget.value && uncensoredKeywords.length > 1) {
+    uncensoredKeywords.pop();
+    renderUncensoredKeywordTags();
   }
 });
 $("#blacklist-input").addEventListener("keydown", (event) => {
@@ -2625,7 +3273,10 @@ for (const button of document.querySelectorAll(".nav-item")) {
     activeView = button.dataset.view;
     if (activeView === "all") selectedSubscriptionId = "";
     renderSubscriptions();
-    if (activeView === "actresses") void loadActresses();
+    if (activeView === "actresses") {
+      if (actressPagesLoaded <= 1) void loadActresses();
+      void loadActressNames();
+    }
   });
 }
 $("#add-actress").addEventListener("click", (event) => {
@@ -2654,8 +3305,7 @@ $("#actress-add-form").addEventListener("submit", async (event) => {
     form.reset();
     form.hidden = true;
     $("#add-actress").setAttribute("aria-expanded", "false");
-    if (actressesLoading) await actressesLoading;
-    await loadActresses();
+    await Promise.all([loadActresses({ reset: true }), loadActressNames()]);
     toast(`已添加 ${result.source_name}。`);
   } catch (error) {
     errorMessage.textContent = error.message;
@@ -2670,6 +3320,7 @@ $("#actress-merge-form").addEventListener("submit", async (event) => {
   const button = form.querySelector('button[type="submit"]');
   await mergeActress($("#actress-merge-source").value, $("#actress-merge-target").value, button, $("#actress-merge-state"));
 });
+$("#actress-merge-panel").addEventListener("toggle", () => void loadActressNames());
 $("#selected-scan").addEventListener("click", () => runScan(selectedSubscriptionId));
 $("#selected-repair-data").addEventListener("click", async (event) => {
   const button = event.currentTarget;
@@ -2678,38 +3329,47 @@ $("#selected-repair-data").addEventListener("click", async (event) => {
   button.textContent = "正在排队…";
   try {
     const result = await api(`/api/subscriptions/${encodeURIComponent(selectedSubscriptionId)}/repair`, { method: "POST" });
-    awaitedRepairJobs.add(result.job_id);
-    repairJobs = [...repairJobs.filter((job) => job.job_id !== result.job_id), result];
-    renderDataRepairStatus(repairJobs);
+    acceptQueuedRepair(result);
     toast(result.message || "数据修复已排队。");
   } catch (error) {
     renderDataRepairStatus(repairJobs);
     toast(error.message, true);
   }
 });
+$("#subscription-details-toggle").addEventListener("click", (event) => {
+  setSubscriptionDetailsExpanded(event.currentTarget.getAttribute("aria-expanded") !== "true");
+});
 $("#existing-toggle").addEventListener("click", (event) => {
   const button = event.currentTarget;
-  const expanded = button.getAttribute("aria-expanded") === "true";
-  button.setAttribute("aria-expanded", String(!expanded));
-  $("#existing-content").hidden = expanded;
+  const expanded = button.getAttribute("aria-expanded") !== "true";
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "收起列表" : "展开列表";
+  $("#existing-content").hidden = !expanded;
+  scheduleLogViewportFill();
 });
-for (const [inputId, clearId, render, resultsSelector] of [
-  ["existing-keyword", "clear-existing-keyword", renderExistingVideos, ".existing-section .table-wrap"],
-]) {
-  const input = $(`#${inputId}`);
-  const clear = $(`#${clearId}`);
-  const update = () => {
-    clear.hidden = !input.value;
-    render();
-    $(resultsSelector).scrollTop = 0;
-  };
-  input.addEventListener("input", update);
-  clear.addEventListener("click", () => {
-    input.value = "";
-    input.focus();
-    update();
-  });
+const existingKeywordInput = $("#existing-keyword");
+const existingKeywordClear = $("#clear-existing-keyword");
+function updateExistingKeyword() {
+  existingKeywordClear.hidden = !existingKeywordInput.value;
+  renderExistingVideos();
+  scheduleLogViewportFill();
 }
+existingKeywordInput.addEventListener("input", updateExistingKeyword);
+existingKeywordClear.addEventListener("click", () => {
+  existingKeywordInput.value = "";
+  existingKeywordInput.focus();
+  updateExistingKeyword();
+});
+$("#actress-keyword").addEventListener("input", searchActresses);
+$("#clear-actress-keyword").addEventListener("click", () => {
+  const input = $("#actress-keyword");
+  input.value = "";
+  input.focus();
+  searchActresses();
+});
+$("#actress-page-retry").addEventListener("click", () => void loadActresses({
+  append: actressLoadError ? actressRetryAppend : Boolean(actressPageCursor),
+}));
 const logKeywordInput = $("#log-keyword");
 const logKeywordClear = $("#clear-log-keyword");
 const updateLogKeyword = () => {
@@ -2746,6 +3406,7 @@ function setLogFullscreen(enabled) {
   button.title = enabled ? "退出全屏日志（Esc）" : "全屏查看日志";
   button.textContent = enabled ? "×" : "⛶";
   if (enabled) $("#log-list").focus({ preventScroll: true });
+  scheduleLogViewportFill();
 }
 $("#log-fullscreen").addEventListener("click", () => {
   setLogFullscreen(!$("#log-section").classList.contains("is-fullscreen"));
@@ -2762,8 +3423,19 @@ $("#scan-now").addEventListener("click", () => {
   if (["running", "waiting_retry"].includes(currentStatus.state) && currentStatus.run_id) stopScan();
   else runScan();
 });
+$("#open-task-queue").addEventListener("click", () => {
+  showTaskQueueNotice("");
+  if (!savingTaskQueueOrder) taskQueue = null;
+  renderTaskQueue();
+  taskQueueDialog.showModal();
+  void refreshTaskQueue(true);
+});
+taskQueueDialog.addEventListener("close", () => finishTaskQueueDrag(null, false));
 $("#save-settings").addEventListener("click", () => saveSettings());
 $("#save-settings-footer").addEventListener("click", () => saveSettings());
+$("#poster-watermark-controls").addEventListener("change", renderPosterWatermarkPreview);
+$("#poster-watermark-controls").addEventListener("input", renderPosterWatermarkPreview);
+$("#poster-preview-examples").addEventListener("change", renderPosterWatermarkPreview);
 $("#add-path-mapping").addEventListener("click", () => {
   pathMappings.push({ local: "", remote: "" });
   renderPathMappings();
@@ -2797,6 +3469,13 @@ window.setInterval(() => {
     }
   }
   renderRetryCountdown(repairJobs.find((job) => ["queued", "running"].includes(job.state) && job.phase === "waiting_retry"));
+  if (taskQueueDialog.open) {
+    const now = Date.now();
+    for (const elapsed of taskQueueDialog.querySelectorAll("[data-task-started-at]")) {
+      const duration = taskQueueDuration(elapsed.dataset.taskStartedAt, now);
+      elapsed.textContent = duration ? `已运行 ${duration}` : "";
+    }
+  }
   if (currentStatus.state === "waiting_retry") {
     renderStatus(currentStatus);
     renderScanButtons();
