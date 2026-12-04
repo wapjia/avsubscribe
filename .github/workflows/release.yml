@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,17 +17,20 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Verify FPK version
         shell: bash
         run: |
           version=$(tar -xOzf AVSubscribe.fpk manifest | awk '$1 == "version" { print $3 }')
-          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
-            echo "FPK version $version does not match tag $GITHUB_REF_NAME"
+          if [[ "v$version" != "$RELEASE_TAG" ]]; then
+            echo "FPK version $version does not match tag $RELEASE_TAG"
             exit 1
           fi
 
@@ -29,5 +38,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" AVSubscribe.fpk \
-            --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release create "$RELEASE_TAG" AVSubscribe.fpk \
+            --verify-tag --generate-notes --title "$RELEASE_TAG"
