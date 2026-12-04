@@ -2099,6 +2099,7 @@ const LOG_EVENT_LABELS = {
   downloader_query_started: "下载器", downloader_query_completed: "下载器",
   local_scan_started: "本地扫描", local_scan_completed: "本地扫描",
   mteam_search_started: "M-Team 搜索", mteam_search_completed: "M-Team 搜索",
+  mteam_vr_candidate_filter: "M-Team 搜索",
   retry_waiting: "限流等待", waiting_retry: "限流等待", retry_resuming: "继续检查", rate_limited: "限流",
   debug_decision: "检查依据", debug_performance: "性能统计", release: "资源处理", duplicate_task: "已有任务",
   debug_http_response: "接口响应", debug_artwork: "本地资料",
@@ -3067,6 +3068,7 @@ async function loadSettings() {
   $("#downloader-state").textContent = client.url ? "已配置" : "未配置";
   $("#auto-scan").checked = settings.auto_scan;
   $("#freeleech-only").checked = Boolean(settings.freeleech_only);
+  $("#block-vr-videos").checked = Boolean(settings.block_vr_videos);
   uncensoredKeywords = Array.isArray(settings.uncensored_keywords) ? [...settings.uncensored_keywords] : ["LTX"];
   renderUncensoredKeywordTags();
   $("#poll-interval").value = settings.poll_interval_minutes;
@@ -3146,6 +3148,7 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     poll_interval_minutes: Number($("#poll-interval").value),
     mteam_request_interval_seconds: Number($("#mteam-request-interval").value), auto_scan: $("#auto-scan").checked,
     freeleech_only: $("#freeleech-only").checked,
+    block_vr_videos: $("#block-vr-videos").checked,
     uncensored_keywords: [...uncensoredKeywords, ...pendingUncensoredKeywords],
     local_multi_disk_wash: $("#local-multi-disk-wash").checked,
     repair_use_api_cache: $("#repair-use-api-cache").checked,
@@ -3177,6 +3180,7 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     $("#repair-use-api-cache").checked = Boolean(settings.repair_use_api_cache);
     $("#cleanup-orphan-sidecars").checked = Boolean(settings.cleanup_orphan_sidecars);
     $("#freeleech-only").checked = Boolean(settings.freeleech_only);
+    $("#block-vr-videos").checked = Boolean(settings.block_vr_videos);
     uncensoredKeywords = Array.isArray(settings.uncensored_keywords) ? [...settings.uncensored_keywords] : ["LTX"];
     $("#uncensored-keyword").value = "";
     renderUncensoredKeywordTags();

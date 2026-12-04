@@ -854,6 +854,13 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.assertTrue(app.save_settings({"debug_mode": True})["freeleech_only"])
         self.assertFalse(app.save_settings({"freeleech_only": False})["freeleech_only"])
 
+    def test_block_vr_videos_setting_defaults_off_and_persists(self):
+        self.assertFalse(app.public_settings()["block_vr_videos"])
+        self.assertTrue(app.save_settings({"block_vr_videos": True})["block_vr_videos"])
+        self.assertTrue(app.get_settings()["block_vr_videos"])
+        self.assertTrue(app.save_settings({"debug_mode": True})["block_vr_videos"])
+        self.assertFalse(app.save_settings({"block_vr_videos": False})["block_vr_videos"])
+
     def test_log_retention_setting_is_validated_and_persisted(self):
         self.assertEqual(app.get_settings()["log_retention_days"], 15)
         self.assertEqual(app.save_settings({"log_retention_days": 30})["log_retention_days"], 30)
@@ -2864,6 +2871,28 @@ class UpgradeTests(unittest.TestCase):
             }, records, {"mteam_token": "token"}, downloader, [])
         self.assertEqual([call.args[0] for call in detail.call_args_list], ["plain"])
         fetch.assert_called_once_with("plain", "token")
+
+    def test_vr_filter_excludes_search_candidates_before_detail_and_version_selection(self):
+        base = {"resolution": "1080p", "videoCodec": "x264", "hasChineseSubtitle": True,
+                "labelsNew": ["AI破解"], "smallDescr": "LTX"}
+        offers = [
+            {**base, "id": "101", "name": "abvr-123"},
+            {**base, "id": "102", "name": "【vr】 ABC-123", "resolution": "4K", "smallDescr": ""},
+            {**base, "id": "103", "name": "ABC-123 VR"},
+        ]
+        subscription = {"id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+                        "wash_enabled": True, "exclude_non_chinese": False, "uncensored_only": True}
+        for blocked, expected_ids in ((True, ["103"]), (False, ["101", "102"])):
+            with self.subTest(blocked=blocked), \
+                 patch.object(app, "mteam_json", return_value={"data": offers}), \
+                 patch.object(app, "mteam_detail", return_value={"performer": "Actress", "descr": "LTX"}) as detail, \
+                 patch.object(app, "fetch_torrent", return_value=torrent_bytes()) as fetch, \
+                 patch.object(app, "scan_local_releases", return_value={}):
+                app.process_subscription(subscription, {}, {"mteam_token": "token", "block_vr_videos": blocked},
+                                         FakeDownloader(), [])
+                self.assertEqual([call.args[0] for call in fetch.call_args_list], expected_ids)
+                if blocked:
+                    detail.assert_called_once_with("103", "token")
 
     def test_scrape_only_skips_subscription_search_and_updates_bound_local_metadata(self):
         root = Path(self.directory.name) / "scrape-only"

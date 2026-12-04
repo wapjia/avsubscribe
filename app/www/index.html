@@ -116,11 +116,12 @@
       </div>
       </div>
       <div class="settings-group">
-        <div class="settings-group-heading"><h3>检查计划</h3><p>管理自动检查频率和 M-Team 请求节奏。</p></div>
+        <div class="settings-group-heading"><h3>订阅设置</h3><p>管理自动检查、下载筛选和 M-Team 请求间隔。</p></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox"><span class="switch"></span><span>定时检查</span></label></div><div class="settings-row-description"><strong>自动检查订阅</strong><span>按设定间隔搜索新影片；新版本完成后会清理旧下载任务及其数据。</span></div><label class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label></div>
         <div class="settings-row"><div class="settings-control"><label class="interval" for="mteam-request-interval">请求间隔<input id="mteam-request-interval" type="number" min="1" max="60" step="1">秒/次</label></div><div class="settings-row-description"><strong>M-Team API 速度</strong><span>每次请求之间的等待时间；数值越大，请求越慢。默认 5 秒。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label for="uncensored-keyword">无码破解识别关键字</label><div id="uncensored-keyword-tags" class="tag-input"><input id="uncensored-keyword" maxlength="200" autocomplete="off" placeholder="输入关键字，按回车或逗号添加"></div></div><div class="settings-row-description"><strong>用于开启“无码破解”筛选的订阅</strong><span>需同时带有 AI破解 标签。多条用逗号表示“或”；单条内用空格表示“与”，如 Jasna LTX。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="freeleech-only" type="checkbox"><span class="switch"></span><span>仅在免费期下载和洗版</span></label></div><div class="settings-row-description"><strong>适用于定时检查和立即检查</strong><span>选定的版本免计下载流量时才提交。暂未免费时留到下轮检查。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="block-vr-videos" type="checkbox"><span class="switch"></span><span>屏蔽VR视频</span></label></div><div class="settings-row-description"><strong>适用于订阅下载和在线洗版</strong><span>开启后跳过番号含 VR 或标题含【VR】的影片。</span></div></div>
       </div>
       <div class="settings-group">
         <div class="settings-group-heading"><h3>本地维护与诊断</h3><p>控制本地文件整理和日志详细程度。</p></div>

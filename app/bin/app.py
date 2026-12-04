@@ -94,7 +94,7 @@ LOCAL_MTEAM_RANK_VERSION = 3
 MTEAM_RANK_VERSION = 2
 VIDEO_EXTENSIONS = {".3gp", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".rmvb", ".strm", ".ts", ".vob", ".webm", ".wmv"}
 SUBTITLE_EXTENSIONS = {".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"}
-DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "subtitle_collection_dir": "", "log_retention_days": 15, "debug_mode": False}
+DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "subtitle_collection_dir": "", "log_retention_days": 15, "debug_mode": False}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,10})[- _.\u2010-\u2015]+(\d{2,8})(?!\d)", re.IGNORECASE)
 FC2_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2)[- _.\u2010-\u2015]?(PPV)[- _.\u2010-\u2015]+(\d{3,8})(?!\d)", re.IGNORECASE)
 EPISODE_CODE_RE = re.compile(r"S\d{1,2}E\d{1,3}-\d{3,4}", re.IGNORECASE)
@@ -1820,6 +1820,7 @@ def save_settings(payload):
         "mteam_request_interval_seconds": request_interval,
         "auto_scan": bool(payload.get("auto_scan", settings["auto_scan"])),
         "freeleech_only": bool(payload.get("freeleech_only", settings.get("freeleech_only", False))),
+        "block_vr_videos": bool(payload.get("block_vr_videos", settings["block_vr_videos"])),
         "repair_use_api_cache": bool(payload.get("repair_use_api_cache", settings["repair_use_api_cache"])),
         "uncensored_keywords": uncensored_keywords,
         "local_multi_disk_wash": bool(payload.get("local_multi_disk_wash", settings.get("local_multi_disk_wash", False))),
@@ -1877,6 +1878,7 @@ def public_settings(settings=None):
         "mteam_request_interval_seconds": settings.get("mteam_request_interval_seconds", MTEAM_MIN_REQUEST_INTERVAL),
         "auto_scan": settings.get("auto_scan", True),
         "freeleech_only": settings.get("freeleech_only", False),
+        "block_vr_videos": settings.get("block_vr_videos", DEFAULT_SETTINGS["block_vr_videos"]),
         "repair_use_api_cache": settings.get("repair_use_api_cache", DEFAULT_SETTINGS["repair_use_api_cache"]),
         "uncensored_keywords": settings.get("uncensored_keywords", ["LTX"]),
         "local_multi_disk_wash": settings.get("local_multi_disk_wash", False),
@@ -9227,9 +9229,18 @@ def process_subscription(subscription, records, settings, downloader, results, r
             keywords, settings["mteam_token"], subscription["performer"], uncensored_only=uncensored_only,
         )
         candidate_results = search_results
+        if settings.get("block_vr_videos"):
+            candidate_results = [
+                item for item in search_results
+                if "VR" not in item["code"].upper() and "【VR】" not in item["title"].upper()
+            ]
+            blocked_vr_count = len(search_results) - len(candidate_results)
+            if blocked_vr_count:
+                log_event(f"屏蔽VR视频：已跳过 {blocked_vr_count} 条下载候选。",
+                          event="mteam_vr_candidate_filter", subscription=subscription["performer"])
         if uncensored_only:
             candidate_results = filter_uncensored_release_candidates(
-                search_results, settings.get("uncensored_keywords", ["LTX"]), settings["mteam_token"],
+                candidate_results, settings.get("uncensored_keywords", ["LTX"]), settings["mteam_token"],
                 subscription["performer"], settings,
             )
         if settings.get("freeleech_only"):
