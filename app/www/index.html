@@ -12,29 +12,27 @@
     <aside class="sidebar" aria-label="主菜单">
       <header class="brand-row">
         <img class="brand-mark" src="app-icon.png" alt="">
-        <div class="brand"><p class="eyebrow">FNOS · M-TEAM</p><div class="brand-title"><h1>影片订阅</h1><span id="app-version" class="app-version"></span></div></div>
-        <details id="brand-menu" class="brand-menu">
-          <summary id="brand-menu-toggle" title="外观与更新" aria-label="外观与更新">
-            <span class="brand-theme-icon" aria-hidden="true"></span>
-            <!-- Lucide Moon icon, licensed in vendor/lucide-LICENSE.txt. -->
-            <svg class="brand-theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-              <path d="M12 3a6.36 6.36 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
-            </svg>
-            <span id="app-update-dot" class="app-update-dot" aria-hidden="true" hidden></span>
-          </summary>
-          <div class="brand-menu-panel">
-            <label for="appearance-theme">颜色模式</label>
-            <select id="appearance-theme">
-              <option value="system">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-            <div class="app-update-panel">
-              <p id="app-update-status" role="status">正在检查更新…</p>
-              <a id="app-update-link" class="subscription-search-link" hidden>前往 GitHub 下载</a>
-            </div>
+        <div class="brand">
+          <p class="eyebrow">FNOS · M-TEAM</p>
+          <div class="brand-title">
+            <h1>影片订阅</h1>
+            <button id="app-version" class="app-version" type="button" title="检查更新" aria-controls="app-update-panel" aria-expanded="false">
+              <span id="app-version-label"></span>
+              <span id="app-update-dot" class="app-update-dot" aria-hidden="true" hidden></span>
+            </button>
           </div>
-        </details>
+        </div>
+        <button id="theme-toggle" class="brand-theme-toggle" type="button" aria-label="深色模式" aria-pressed="false" title="切换颜色模式">
+          <span class="brand-theme-icon" aria-hidden="true"></span>
+          <!-- Lucide Moon icon, licensed in vendor/lucide-LICENSE.txt. -->
+          <svg class="brand-theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M12 3a6.36 6.36 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+        <div id="app-update-panel" class="app-update-panel" hidden>
+          <p id="app-update-status" role="status">正在检查更新…</p>
+          <a id="app-update-link" class="subscription-search-link" hidden>前往 GitHub 下载</a>
+        </div>
       </header>
       <div class="sidebar-heading"><span>工作区</span></div>
       <nav class="main-nav" aria-label="工作区">

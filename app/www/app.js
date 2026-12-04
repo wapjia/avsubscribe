@@ -10,6 +10,9 @@ const dialog = $("#subscription-dialog");
 const taskQueueDialog = $("#task-queue-dialog");
 const taskQueueContent = $("#task-queue-content");
 const form = $("#subscription-form");
+const appVersionButton = $("#app-version");
+const appUpdatePanel = $("#app-update-panel");
+let appUpdateRequest = null;
 let subscriptions = [];
 let activity = [];
 let logEntries = [];
@@ -116,7 +119,7 @@ let hardlinkAnchor = null;
 let nfoLoad = 0;
 const videoRefreshStates = new Map();
 const appBase = window.location.pathname.replace(/\/$/, "");
-$("#app-version").textContent = `v${APP_VERSION}`;
+$("#app-version-label").textContent = `v${APP_VERSION}`;
 
 function appUrl(path) {
   return `${appBase}${path}`;
@@ -303,7 +306,8 @@ function useSystemBrowser(link) {
   });
 }
 
-async function checkAppUpdate() {
+async function checkAppUpdate({ force = false } = {}) {
+  if (appUpdateRequest && (!force || appUpdateRequest.force)) return;
   const status = $("#app-update-status");
   const dot = $("#app-update-dot");
   const link = $("#app-update-link");
@@ -312,23 +316,37 @@ async function checkAppUpdate() {
     status.textContent = "安装版支持检查更新。";
     return;
   }
+  const request = { force };
+  appUpdateRequest = request;
+  const previousStatus = status.textContent;
+  if (force) status.textContent = "正在检查更新…";
   try {
-    const release = await api("/api/app-update");
+    const release = await api("/api/app-update", { method: force ? "POST" : "GET" });
+    if (appUpdateRequest !== request) return;
     const latest = release.version || "";
     const currentParts = APP_VERSION.split(".").map(Number);
     const latestParts = versionPattern.test(latest) ? latest.split(".").map(Number) : currentParts;
     const changed = latestParts.findIndex((part, index) => part !== currentParts[index]);
     const hasUpdate = changed !== -1 && latestParts[changed] > currentParts[changed];
     dot.hidden = !hasUpdate;
-    $("#brand-menu-toggle").setAttribute("aria-label", hasUpdate ? `外观与更新，有新版本 v${latest}` : "外观与更新");
+    const updateHint = hasUpdate ? `有新版本 v${latest}，点击检查更新` : "检查更新";
+    appVersionButton.title = updateHint;
+    appVersionButton.setAttribute("aria-label", `v${APP_VERSION}，${updateHint}`);
     status.textContent = hasUpdate ? `新版本 v${latest} 已发布`
       : release.unavailable || !latest ? "暂时无法检查更新。" : "已是最新版本";
     link.hidden = !hasUpdate;
     if (hasUpdate) link.href = `https://github.com/wapjia/avsubscribe/releases/tag/v${latest}`;
     else link.removeAttribute("href");
   } catch {
-    if (dot.hidden) status.textContent = "暂时无法检查更新。";
+    if (appUpdateRequest === request) status.textContent = dot.hidden ? "暂时无法检查更新。" : previousStatus;
+  } finally {
+    if (appUpdateRequest === request) appUpdateRequest = null;
   }
+}
+
+function showAppUpdatePanel(open) {
+  appUpdatePanel.hidden = !open;
+  appVersionButton.setAttribute("aria-expanded", String(open));
 }
 
 function renderNumber(cell, code, mteamId, subtitle = "", loadSubtitle = null) {
@@ -3482,8 +3500,22 @@ $("#toggle-token").addEventListener("click", (event) => {
 });
 
 useSystemBrowser($("#app-update-link"));
+appVersionButton.addEventListener("click", () => {
+  showAppUpdatePanel(true);
+  void checkAppUpdate({ force: true });
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!appUpdatePanel.hidden && !appUpdatePanel.contains(event.target) && !appVersionButton.contains(event.target)) {
+    showAppUpdatePanel(false);
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || appUpdatePanel.hidden) return;
+  if (appUpdatePanel.contains(event.target) || appVersionButton.contains(event.target)) appVersionButton.focus();
+  showAppUpdatePanel(false);
+});
 void checkAppUpdate();
-window.setInterval(checkAppUpdate, 60 * 60 * 1000);
+window.setInterval(checkAppUpdate, 15 * 60 * 1000);
 loadSettings().catch((error) => toast(error.message, true));
 refresh();
 window.setInterval(refresh, 5000);

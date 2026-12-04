@@ -2,6 +2,7 @@
   const storageKey = "avsubscribe.theme";
   const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
   let preference = "system";
+  let control;
 
   try {
     const savedPreference = window.localStorage.getItem(storageKey);
@@ -11,35 +12,30 @@
   }
 
   function applyTheme() {
-    document.documentElement.dataset.theme = preference === "system"
+    const theme = preference === "system"
       ? (systemTheme.matches ? "dark" : "light")
       : preference;
+    document.documentElement.dataset.theme = theme;
+    if (control) {
+      control.setAttribute("aria-pressed", String(theme === "dark"));
+      control.title = theme === "dark" ? "切换到浅色模式" : "切换到深色模式";
+    }
   }
 
   applyTheme();
   systemTheme.addEventListener("change", applyTheme);
 
   document.addEventListener("DOMContentLoaded", () => {
-    const menu = document.querySelector("#brand-menu");
-    const control = document.querySelector("#appearance-theme");
-    control.value = preference;
-    control.addEventListener("change", () => {
-      preference = control.value;
+    control = document.querySelector("#theme-toggle");
+    applyTheme();
+    control.addEventListener("click", () => {
+      preference = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
       applyTheme();
       try {
         window.localStorage.setItem(storageKey, preference);
       } catch {
         // The selected theme still applies for the current page.
       }
-    });
-
-    document.addEventListener("pointerdown", (event) => {
-      if (menu.open && !menu.contains(event.target)) menu.open = false;
-    });
-    menu.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !menu.open) return;
-      menu.open = false;
-      menu.querySelector("summary").focus();
     });
   });
 })();

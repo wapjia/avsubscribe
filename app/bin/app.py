@@ -70,8 +70,8 @@ MTEAM_REQUEST_LOCK_FILE = DATA_ROOT / "mteam-request.lock"
 LOG_LOCK_FILE = DATA_ROOT / "activity-log.lock"
 GITHUB_RELEASES_URL = "https://github.com/wapjia/avsubscribe/releases"
 GITHUB_LATEST_RELEASE_URL = GITHUB_RELEASES_URL + "/latest"
-GITHUB_RELEASE_CACHE_SECONDS = 6 * 60 * 60
-GITHUB_RELEASE_RETRY_SECONDS = 15 * 60
+GITHUB_RELEASE_CACHE_SECONDS = 15 * 60
+GITHUB_RELEASE_RETRY_SECONDS = 5 * 60
 GITHUB_RELEASE_VERSION = re.compile(re.escape(GITHUB_RELEASES_URL) + r"/tag/v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
 MTEAM_API_BASE = "https://api.m-team.cc/api"
 MTEAM_API_HOST = "api.m-team.cc"
@@ -1688,7 +1688,7 @@ def file_lock(lock_path=None):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def get_app_update():
+def get_app_update(*, force=False):
     cache_file = DATA_ROOT / "app-update.json"
     with file_lock(DATA_ROOT / "app-update.lock"):
         try:
@@ -1698,8 +1698,13 @@ def get_app_update():
         version = cached.get("version", "")
         unavailable = cached.get("unavailable", False)
         next_check = cached.get("next_check", 0)
-        if not isinstance(next_check, (int, float)) or time.time() >= next_check:
-            request = urllib.request.Request(GITHUB_LATEST_RELEASE_URL, method="HEAD", headers={"User-Agent": APP_NAME})
+        # Expire caches written with the former six-hour lifetime on upgrade.
+        valid_cache = isinstance(next_check, (int, float)) and 0 < next_check - time.time() <= GITHUB_RELEASE_CACHE_SECONDS
+        if force or not valid_cache:
+            request = urllib.request.Request(
+                f"{GITHUB_LATEST_RELEASE_URL}?check={time.time_ns()}", method="HEAD",
+                headers={"User-Agent": APP_NAME, "Cache-Control": "no-cache"},
+            )
             try:
                 with urllib.request.urlopen(request, timeout=5) as response:
                     match = GITHUB_RELEASE_VERSION.fullmatch(response.geturl())
@@ -10375,8 +10380,8 @@ def handle_request():
             result = public_settings()
         elif path == "/api/settings" and method == "POST":
             result = save_settings(read_body())
-        elif path == "/api/app-update" and method == "GET":
-            result = get_app_update()
+        elif path == "/api/app-update" and method in ("GET", "POST"):
+            result = get_app_update(force=method == "POST")
         elif path == "/api/poster-watermark-preview" and method == "GET":
             image = render_poster_watermark_preview(os.environ.get("QUERY_STRING", ""))
             emit("200 OK", "image/png", image)

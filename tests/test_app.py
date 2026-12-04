@@ -678,12 +678,34 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
             request.assert_called_once()
-            self.assertEqual(request.call_args.args[0].full_url, app.GITHUB_LATEST_RELEASE_URL)
-            self.assertEqual(request.call_args.args[0].get_method(), "HEAD")
-            self.assertIsNone(request.call_args.args[0].get_header("Authorization"))
+            first_request = request.call_args.args[0]
+            request_url = urllib.parse.urlsplit(first_request.full_url)
+            self.assertEqual(request_url._replace(query="").geturl(), app.GITHUB_LATEST_RELEASE_URL)
+            self.assertRegex(request_url.query, r"^check=\d+$")
+            self.assertEqual(first_request.get_method(), "HEAD")
+            self.assertEqual(first_request.get_header("Cache-control"), "no-cache")
+            self.assertIsNone(first_request.get_header("Authorization"))
             clock += app.GITHUB_RELEASE_CACHE_SECONDS
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
+            self.assertEqual(request.call_count, 2)
+            self.assertNotEqual(request.call_args.args[0].full_url, first_request.full_url)
+
+    def test_app_update_replaces_legacy_cache_and_manual_check_bypasses_fresh_cache(self):
+        cache_file = self.test_root / "app-update.json"
+        app.write_json(cache_file, {"version": "1.3.30", "next_check": 100 + 6 * 60 * 60})
+        current = FakeResponse()
+        current.geturl = lambda: app.GITHUB_RELEASES_URL + "/tag/v1.3.36"
+        newer = FakeResponse()
+        newer.geturl = lambda: app.GITHUB_RELEASES_URL + "/tag/v1.3.37"
+        with patch.object(app.time, "time", return_value=100), \
+             patch.object(app.urllib.request, "urlopen", side_effect=[current, newer]) as request:
+            self.assertEqual(app.get_app_update()["version"], "1.3.36")
+            self.assertEqual(app.get_app_update()["version"], "1.3.36")
+            with patch.dict(os.environ, {"PATH_INFO": "/api/app-update", "REQUEST_METHOD": "POST"}), \
+                 patch.object(app, "emit_json") as emit:
+                app.handle_request()
+            emit.assert_called_once_with("200 OK", {"version": "1.3.37", "unavailable": False})
             self.assertEqual(request.call_count, 2)
 
     def test_app_update_ignores_invalid_and_prerelease_tags(self):
