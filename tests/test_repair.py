@@ -360,22 +360,23 @@ class DataRepairTests(unittest.TestCase):
         self.assertNotEqual(self.saved(path)["mediainfo"], "old")
         subtitles.assert_called_once()
 
-    def test_external_chinese_missing_subtitles_bypasses_old_cooldown_and_collects(self):
+    def test_external_chinese_missing_subtitles_bypasses_old_cooldown_and_saves_alongside_video(self):
         path = self.video(identifier="22222", extra={"subtitle_check": {"state": "not_found", "checked_epoch": 9999999999}})
         collection = self.root / "subtitles"
         settings = app.get_settings()
         settings["subtitle_collection_dir"] = str(collection)
         app.write_json(app.SETTINGS_FILE, settings)
+        subtitle = path.with_name(path.stem + ".MT.zh-HK.srt")
         def download(code, identifier, paths, token):
             self.assertEqual(paths, [path])
-            subtitle = path.with_name(path.stem + ".MT.zh-HK.srt")
             subtitle.write_text("subtitle", encoding="utf-8")
             return {"status": "downloaded", "files": [str(subtitle)], "downloads": 42}
         with patch.object(app, "mteam_detail", return_value=self.detail()), patch.object(app, "mteam_subtitle_download", side_effect=download) as subtitles:
             job = self.run_job()
         subtitles.assert_called_once()
         self.assertEqual(job["summary"]["subtitles_downloaded"], 1)
-        self.assertEqual((collection / "ABC-123.srt").read_text(), "subtitle")
+        self.assertEqual(subtitle.read_text(encoding="utf-8"), "subtitle")
+        self.assertFalse(collection.exists())
         with closing(sqlite3.connect(app.LOCAL_VIDEO_DATABASE)) as database:
             self.assertEqual(database.execute("select mteam_id from local_video_files").fetchone()[0], "22222")
 

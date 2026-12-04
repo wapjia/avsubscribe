@@ -4,12 +4,38 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>女优订阅 · AVSubscribe</title>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main class="shell">
     <aside class="sidebar" aria-label="主菜单">
-      <header class="brand-row"><img class="brand-mark" src="app-icon.png" alt=""><div class="brand"><p class="eyebrow">FNOS · M-TEAM</p><div class="brand-title"><h1>影片订阅</h1><span id="app-version" class="app-version"></span></div></div></header>
+      <header class="brand-row">
+        <img class="brand-mark" src="app-icon.png" alt="">
+        <div class="brand"><p class="eyebrow">FNOS · M-TEAM</p><div class="brand-title"><h1>影片订阅</h1><span id="app-version" class="app-version"></span></div></div>
+        <details id="brand-menu" class="brand-menu">
+          <summary id="brand-menu-toggle" title="外观与更新" aria-label="外观与更新">
+            <span class="brand-theme-icon" aria-hidden="true"></span>
+            <!-- Lucide Moon icon, licensed in vendor/lucide-LICENSE.txt. -->
+            <svg class="brand-theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 3a6.36 6.36 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+            <span id="app-update-dot" class="app-update-dot" aria-hidden="true" hidden></span>
+          </summary>
+          <div class="brand-menu-panel">
+            <label for="appearance-theme">颜色模式</label>
+            <select id="appearance-theme">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+            <div class="app-update-panel">
+              <p id="app-update-status" role="status">正在检查更新…</p>
+              <a id="app-update-link" class="subscription-search-link" hidden>前往 GitHub 下载</a>
+            </div>
+          </div>
+        </details>
+      </header>
       <div class="sidebar-heading"><span>工作区</span></div>
       <nav class="main-nav" aria-label="工作区">
         <button class="nav-item active" data-view="all" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span><span>仪表台</span></button>
@@ -119,37 +145,9 @@
         <div class="settings-group-heading"><h3>订阅设置</h3><p>管理自动检查、下载筛选和 M-Team 请求间隔。</p></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox"><span class="switch"></span><span>定时检查</span></label></div><div class="settings-row-description"><strong>自动检查订阅</strong><span>按设定间隔搜索新影片；新版本完成后会清理旧下载任务及其数据。</span></div><label class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label></div>
         <div class="settings-row"><div class="settings-control"><label class="interval" for="mteam-request-interval">请求间隔<input id="mteam-request-interval" type="number" min="1" max="60" step="1">秒/次</label></div><div class="settings-row-description"><strong>M-Team API 速度</strong><span>每次请求之间的等待时间；数值越大，请求越慢。默认 5 秒。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label for="uncensored-keyword">无码破解识别关键字</label><div id="uncensored-keyword-tags" class="tag-input"><input id="uncensored-keyword" maxlength="200" autocomplete="off" placeholder="输入关键字，按回车或逗号添加"></div></div><div class="settings-row-description"><strong>用于开启“无码破解”筛选的订阅</strong><span>需同时带有 AI破解 标签。多条用逗号表示“或”；单条内用空格表示“与”，如 Jasna LTX。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label for="uncensored-keyword">无码破解识别关键字</label><div id="uncensored-keyword-tags" class="tag-input"><input id="uncensored-keyword" maxlength="200" autocomplete="off" placeholder="输入关键字，按回车或逗号添加"></div></div><div class="settings-row-description"><strong>用于开启「仅下载无码破解影片」的订阅</strong><span>需同时带有 AI破解 标签。多条用逗号表示“或”；单条内用空格表示“与”，如 Jasna LTX。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="freeleech-only" type="checkbox"><span class="switch"></span><span>仅在免费期下载和洗版</span></label></div><div class="settings-row-description"><strong>适用于定时检查和立即检查</strong><span>选定的版本免计下载流量时才提交。暂未免费时留到下轮检查。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="block-vr-videos" type="checkbox"><span class="switch"></span><span>屏蔽VR视频</span></label></div><div class="settings-row-description"><strong>适用于订阅下载和在线洗版</strong><span>开启后跳过番号含 VR 或标题含【VR】的影片。</span></div></div>
-      </div>
-      <div class="settings-group">
-        <div class="settings-group-heading"><h3>本地维护与诊断</h3><p>控制本地文件整理和日志详细程度。</p></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="repair-use-api-cache" type="checkbox" checked><span class="switch"></span><span>修复数据时允许读取接口缓存</span></label></div><div class="settings-row-description"><strong>适用于整订阅和单文件修复</strong><span>默认开启。复用有效的 M-Team 详情和 DMM 资料，缺失或过期时重新请求。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="local-multi-disk-wash" type="checkbox"><span class="switch"></span><span>洗版本地重复番号</span></label></div><div class="settings-row-description"><strong>仅限同一女优的订阅目录</strong><span>比较目录内同番号影片；仅在分辨率或中文等级明确较低时删除本地文件，不跨女优目录洗版。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="cleanup-orphan-sidecars" type="checkbox"><span class="switch"></span><span>清理孤立配套文件</span></label></div><div class="settings-row-description"><strong>自动清理孤立配套文件和空目录</strong><span>检查时清理找不到对应视频的 NFO 和字幕，以及只剩图片或配套文件的子目录。原本就为空的子目录也会清理。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="debug-mode" type="checkbox"><span class="switch"></span><span>调试模式</span></label></div><div class="settings-row-description"><strong>记录检查详情和接口响应</strong><span>「接口响应」日志显示请求耗时，展开后可查看并复制脱敏后的 JSON。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="interval" for="log-retention-days">日志保存时间<input id="log-retention-days" type="number" min="1" max="365" step="1">天</label></div><div class="settings-row-description"><strong>自动清理过期日志</strong><span>默认保存 15 天；清理按时间执行，不限制日志总条数。</span></div></div>
-      </div>
-      <div class="settings-group">
-        <div class="settings-group-heading"><h3>影片资料翻译</h3><p id="azure-key-state" class="field-state">未配置</p></div>
-        <div class="form-grid azure-settings">
-          <div>
-            <label for="azure-key">Azure Translator 密钥</label>
-            <div class="secret-row">
-              <input id="azure-key" type="password" autocomplete="new-password" aria-describedby="azure-settings-note">
-              <button id="clear-azure-key" class="icon-button" type="button" title="清除 Azure 密钥" aria-label="清除 Azure 翻译密钥" disabled>×</button>
-            </div>
-          </div>
-          <label for="azure-region">Azure 区域（可选）<input id="azure-region" type="text" autocomplete="off" placeholder="例如 eastasia"></label>
-        </div>
-        <p id="azure-settings-note" class="path-hint">检查或修复时翻译标题、基本资料、系列和简介，并同步同名 NFO 的标题和简介。区域资源请填写 Azure 控制台显示的区域代码。</p>
-      </div>
-      <div class="settings-group">
-        <div class="settings-group-heading"><h3>字幕汇总</h3><p>供 MDC-NG 的女优刮削流程读取本地中文字幕。</p></div>
-        <label class="settings-field-label" for="subtitle-collection-dir">飞牛本地目录</label>
-        <input id="subtitle-collection-dir" type="text" placeholder="例如 /vol2/1000/media/Subtitles，留空关闭" aria-describedby="subtitle-collection-note">
-        <p id="subtitle-collection-note" class="path-hint">每轮订阅检查后，将中文字幕等级且文件名带 .MT. 标记的字幕复制到此目录，供 MDC-NG 刮削女优影片时识别；按“番号.扩展名”命名，如 ABC-123.srt。源字幕保留，目录不存在时自动创建；同番号、同扩展名优先选修改时间较新的文件。</p>
       </div>
       <section class="settings-group poster-watermark-settings" aria-labelledby="poster-watermark-title">
         <div class="settings-group-heading">
@@ -218,6 +216,28 @@
           </figure>
         </div>
       </section>
+      <div class="settings-group">
+        <div class="settings-group-heading"><h3>本地维护与诊断</h3><p>控制本地文件整理和日志详细程度。</p></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="repair-use-api-cache" type="checkbox" checked><span class="switch"></span><span>修复数据时允许读取接口缓存</span></label></div><div class="settings-row-description"><strong>适用于整订阅和单文件修复</strong><span>默认开启。复用有效的 M-Team 详情和 DMM 资料，缺失或过期时重新请求。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="local-multi-disk-wash" type="checkbox"><span class="switch"></span><span>洗版本地重复番号</span></label></div><div class="settings-row-description"><strong>仅限同一女优的订阅目录</strong><span>比较目录内同番号影片；仅在分辨率或中文等级明确较低时删除本地文件，不跨女优目录洗版。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="cleanup-orphan-sidecars" type="checkbox"><span class="switch"></span><span>清理孤立配套文件</span></label></div><div class="settings-row-description"><strong>自动清理孤立配套文件和空目录</strong><span>检查时清理找不到对应视频的 NFO 和字幕，以及只剩图片或配套文件的子目录。原本就为空的子目录也会清理。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="debug-mode" type="checkbox"><span class="switch"></span><span>调试模式</span></label></div><div class="settings-row-description"><strong>记录检查详情和接口响应</strong><span>「接口响应」日志显示请求耗时，展开后可查看并复制脱敏后的 JSON。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="interval" for="log-retention-days">日志保存时间<input id="log-retention-days" type="number" min="1" max="365" step="1">天</label></div><div class="settings-row-description"><strong>自动清理过期日志</strong><span>默认保存 15 天；清理按时间执行，不限制日志总条数。</span></div></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-heading"><h3>影片资料翻译</h3><p id="azure-key-state" class="field-state">未配置</p></div>
+        <div class="form-grid azure-settings">
+          <div>
+            <label for="azure-key">Azure Translator 密钥</label>
+            <div class="secret-row">
+              <input id="azure-key" type="password" autocomplete="new-password" aria-describedby="azure-settings-note">
+              <button id="clear-azure-key" class="icon-button" type="button" title="清除 Azure 密钥" aria-label="清除 Azure 翻译密钥" disabled>×</button>
+            </div>
+          </div>
+          <label for="azure-region">Azure 区域（可选）<input id="azure-region" type="text" autocomplete="off" placeholder="例如 eastasia"></label>
+        </div>
+        <p id="azure-settings-note" class="path-hint">检查或修复时翻译标题、基本资料、系列和简介，并同步同名 NFO 的标题和简介。区域资源请填写 Azure 控制台显示的区域代码。</p>
+      </div>
       <div class="settings-save-bar"><span>更改需要保存后才会生效。</span><button id="save-settings-footer" class="primary" type="button">保存设置</button></div>
       </section>
 
@@ -297,8 +317,9 @@
       <label for="download-dir">下载文件夹</label><input id="download-dir" required placeholder="例如：/vol1/video/三上悠亚">
       <p class="path-hint">填写飞牛与下载器都能访问的绝对路径。</p>
       <label class="toggle wash-toggle"><input id="exclude-non-chinese" type="checkbox" checked><span class="switch"></span><span>排除非中文影片</span></label>
-      <label class="toggle wash-toggle"><input id="uncensored-only" type="checkbox" checked><span class="switch"></span><span>无码破解</span></label>
+      <label class="toggle wash-toggle"><input id="uncensored-only" type="checkbox" checked><span class="switch"></span><span>仅下载无码破解影片</span></label>
       <p class="path-hint">开启后只处理带有 AI破解 标签，且命中设置中识别关键字的资源。</p>
+      <label class="toggle wash-toggle"><input id="only-4k" type="checkbox"><span class="switch"></span><span>仅下载4K影片</span></label>
       <label class="toggle wash-toggle scrape-only-toggle"><input id="skip-new-downloads" type="checkbox" aria-describedby="skip-new-downloads-hint"><span class="switch"></span><span>仅刮削不下载</span></label>
       <p id="skip-new-downloads-hint" class="path-hint">开启后跳过订阅搜索、下载新影片和在线洗版，继续刮削本地影片资料。</p>
       <label class="toggle wash-toggle"><input id="wash-enabled" type="checkbox" checked><span class="switch"></span><span>自动洗版并清理旧版本</span></label>

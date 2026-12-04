@@ -669,6 +669,32 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.ensure_subscription_dir_impl = app.ensure_subscription_download_dir
         self.ensure_subscription_dir = self.enterContext(patch.object(app, "ensure_subscription_download_dir"))
 
+    def test_app_update_reuses_release_cache_and_keeps_known_version_offline(self):
+        clock = 100
+        latest_release = FakeResponse()
+        latest_release.geturl = lambda: app.GITHUB_RELEASES_URL + "/tag/v1.3.100"
+        with patch.object(app.time, "time", side_effect=lambda: clock), \
+             patch.object(app.urllib.request, "urlopen", side_effect=[latest_release, TimeoutError()]) as request:
+            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
+            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[0].full_url, app.GITHUB_LATEST_RELEASE_URL)
+            self.assertEqual(request.call_args.args[0].get_method(), "HEAD")
+            self.assertIsNone(request.call_args.args[0].get_header("Authorization"))
+            clock += app.GITHUB_RELEASE_CACHE_SECONDS
+            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
+            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
+            self.assertEqual(request.call_count, 2)
+
+    def test_app_update_ignores_invalid_and_prerelease_tags(self):
+        for url in (app.GITHUB_RELEASES_URL + "/tag/v1.3.99-rc.1", app.GITHUB_RELEASES_URL):
+            with self.subTest(url=url):
+                (self.test_root / "app-update.json").unlink(missing_ok=True)
+                reply = FakeResponse()
+                reply.geturl = lambda: url
+                with patch.object(app.urllib.request, "urlopen", return_value=reply):
+                    self.assertEqual(app.get_app_update(), {"version": "", "unavailable": True})
+
     def test_subscription_create_and_edit_ensure_download_directories_exist(self):
         actual_directory = self.test_root / "actual" / "subscription"
         self.ensure_subscription_dir_impl(str(actual_directory))
@@ -876,91 +902,13 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         self.assertEqual(app.get_settings()["downloader"]["type"], "qbittorrent")
         self.assertEqual(app.public_settings()["downloader"]["type"], "qbittorrent")
 
-    def test_subtitle_collection_directory_setting_validation_and_persistence(self):
-        self.assertEqual(app.public_settings()["subtitle_collection_dir"], "")
-        saved = app.save_settings({"subtitle_collection_dir": " /vol2/media/subs/../Subtitles/ "})
-        self.assertEqual(saved["subtitle_collection_dir"], "/vol2/media/Subtitles")
-        app.save_settings({"debug_mode": True})
-        self.assertEqual(app.get_settings()["subtitle_collection_dir"], "/vol2/media/Subtitles")
-        for invalid in ("relative", "/", "/tmp/..", "/tmp/\nsubs", None, 123):
-            with self.subTest(invalid=invalid), self.assertRaises(app.AppError):
-                app.save_settings({"subtitle_collection_dir": invalid})
-        self.assertEqual(app.save_settings({"subtitle_collection_dir": ""})["subtitle_collection_dir"], "")
-
-    def test_subtitle_collection_copies_only_external_chinese_and_preserves_sources(self):
-        source_dir = Path(app.DATA_ROOT) / "subtitle-source"
-        source_dir.mkdir()
-        sources = []
-        rows = []
-        for code, grade, extension in (("ABC-123", 1, ".srt"), ("ABC-124", 2, ".ass"), ("ABC-125", 0, ".srt")):
-            subtitle = source_dir / f"{code}-U.MT.zh-HK{extension}"
-            subtitle.write_text(f"subtitle {code}", encoding="utf-8")
-            sources.append(subtitle)
-            rows.append({"code": code, "files": [{"rank": [1, grade, 1], "subtitle_paths": [str(subtitle)]}]})
-        unrelated = source_dir / "ABC-123-elsewhere.srt"
-        unrelated.write_text("not downloaded by app", encoding="utf-8")
-        rows[0]["files"][0]["subtitle_paths"].append(str(unrelated))
-        dest = Path(app.DATA_ROOT) / "collection"
-        self.assertEqual(app.collect_subscription_subtitles(rows, str(dest), "Actress"), {"copied": 1, "unchanged": 0, "failed": 0})
-        self.assertEqual([file.name for file in dest.iterdir()], ["ABC-123.srt"])
-        self.assertEqual((dest / "ABC-123.srt").read_bytes(), sources[0].read_bytes())
-        self.assertNotIn("not downloaded by app", (dest / "ABC-123.srt").read_text(encoding="utf-8"))
-        self.assertTrue(all(source.exists() for source in sources))
-        with patch.object(app.shutil, "copy2", side_effect=AssertionError("unchanged subtitles must not be copied")):
-            self.assertEqual(app.collect_subscription_subtitles(rows, str(dest))["unchanged"], 1)
-        disabled = Path(app.DATA_ROOT) / "disabled"
-        self.assertEqual(app.collect_subscription_subtitles(rows, "")["copied"], 0)
-        self.assertFalse(disabled.exists())
-
-    def test_subtitle_collection_prefers_newest_same_extension_and_copies_other_formats(self):
-        root = Path(app.DATA_ROOT) / "collection-versions"
-        root.mkdir()
-        older = root / "ABC-123-old.MT.zh-HK.srt"
-        newer = root / "ABC-123-new.MT.zh-HK.srt"
-        ass = root / "ABC-123.MT.zh-HK.ass"
-        for source, content, stamp in ((older, "old", 1000), (newer, "new", 2000), (ass, "ass", 2000)):
-            source.write_text(content, encoding="utf-8")
-            os.utime(source, (stamp, stamp))
-        rows = [{"code": "ABC-123", "files": [{"rank": [1, 1, 1], "subtitle_paths": [str(older), str(newer), str(ass)]}]}]
-        dest = root / "out"
-        self.assertEqual(app.collect_subscription_subtitles(rows, str(dest))["copied"], 2)
-        self.assertEqual((dest / "ABC-123.srt").read_text(), "new")
-        self.assertTrue((dest / "ABC-123.ass").exists())
-        newer.write_text("updated", encoding="utf-8")
-        os.utime(newer, (3000, 3000))
-        self.assertEqual(app.collect_subscription_subtitles(rows, str(dest))["copied"], 1)
-        self.assertEqual((dest / "ABC-123.srt").read_text(), "updated")
-        self.assertEqual(app.collect_subscription_subtitles([{ "code": "ABC-123", "files": [{"rank": [1, 1, 1], "subtitle_paths": [str(older)]}]}], str(dest))["unchanged"], 1)
-
-    def test_subtitle_collection_failure_preserves_existing_target_and_logs_warning(self):
-        root = Path(app.DATA_ROOT) / "collection-failed"
-        root.mkdir()
-        source = root / "ABC-123.MT.zh-HK.srt"
-        source.write_text("new", encoding="utf-8")
-        dest = root / "out"
-        dest.mkdir()
-        target = dest / "ABC-123.srt"
-        target.write_text("old", encoding="utf-8")
-        os.utime(target, (1000, 1000))
-        rows = [{"code": "ABC-123", "files": [{"rank": [1, 1, 1], "subtitle_paths": [str(source)]}]}]
-        with patch.object(app.shutil, "copy2", side_effect=PermissionError("read only")):
-            self.assertEqual(app.collect_subscription_subtitles(rows, str(dest), "Actress")["failed"], 1)
-        self.assertEqual(target.read_text(), "old")
-        self.assertTrue(source.exists())
-        self.assertTrue(any(entry["event"] == "subtitle_collection_failed" and entry["level"] == "warning" for entry in app.get_logs()))
-        self.assertEqual(sorted(file.name for file in dest.iterdir()), ["ABC-123.srt"])
-
-    def test_orphan_cleanup_excludes_subtitle_collection_directory(self):
-        root = Path(app.DATA_ROOT) / "collection-cleanup"
-        collected = root / "collection"
-        collected.mkdir(parents=True)
-        exported = collected / "ABC-123.srt"
-        exported.touch()
-        orphan = root / "DEF-456.srt"
-        orphan.touch()
-        app.cleanup_orphan_sidecars(str(root), excluded_dirs=[str(collected)])
-        self.assertTrue(exported.exists())
-        self.assertFalse(orphan.exists())
+    def test_retired_subtitle_collection_setting_only_preserves_the_saved_directory(self):
+        directory = str(Path(app.DATA_ROOT) / "subtitles")
+        app.write_json(app.SETTINGS_FILE, {"subtitle_collection_dir": directory})
+        self.assertNotIn("subtitle_collection_dir", app.public_settings())
+        saved = app.save_settings({"debug_mode": True, "subtitle_collection_dir": "/ignored"})
+        self.assertNotIn("subtitle_collection_dir", saved)
+        self.assertEqual(app.get_settings()["subtitle_collection_dir"], directory)
 
     def test_subscription_counts_follow_indexed_video_files_and_removals(self):
         root = Path(app.DATA_ROOT) / "counts"
@@ -1074,6 +1022,14 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         updated = app.update_subscription(subscription["id"], {"performer": "Updated"})
         self.assertFalse(updated["exclude_non_chinese"])
         self.assertFalse(app.list_subscriptions()[0]["exclude_non_chinese"])
+
+    def test_subscription_4k_filter_defaults_off_and_persists_per_subscription(self):
+        subscription = app.create_subscription({"performer": "Actress", "download_dir": "/video/one"})
+        self.assertFalse(subscription["only_4k"])
+        app.update_subscription(subscription["id"], {"only_4k": True})
+        app.update_subscription(subscription["id"], {"performer": "Updated"})
+        self.assertTrue(app.list_subscriptions()[0]["only_4k"])
+        self.assertFalse(app.update_subscription(subscription["id"], {"only_4k": False})["only_4k"])
 
     def test_subscription_scrape_only_defaults_off_and_is_saved_per_subscription(self):
         regular = app.create_subscription({"performer": "One", "download_dir": "/video/one"})
@@ -2894,6 +2850,55 @@ class UpgradeTests(unittest.TestCase):
                 if blocked:
                     detail.assert_called_once_with("103", "token")
 
+    def test_4k_filter_applies_before_language_priority_to_download_and_upgrade(self):
+        offers = [
+            {"id": "101", "name": "ABC-123 1080p", "resolution": "1080p", "videoCodec": "x264",
+             "labelsNew": ["中字"]},
+            {"id": "102", "name": "ABC-123", "videoCodec": "x264", "hasChineseSubtitle": True},
+        ]
+        details = {
+            "101": {"performer": "Actress", "resolution": "1080p", "labelsNew": ["中字"]},
+            "102": {"performer": "Actress", "resolution": "2160p", "hasChineseSubtitle": True, "videoCodec": "x264"},
+        }
+        subscription = {"id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+                        "wash_enabled": True, "uncensored_only": False}
+        for existing in (False, True):
+            for only_4k in (False, True):
+                with self.subTest(existing=existing, only_4k=only_4k), \
+                     patch.object(app, "mteam_json", return_value={"data": offers}), \
+                     patch.object(app, "mteam_detail", side_effect=lambda identifier, token: details[identifier]) as detail, \
+                     patch.object(app, "fetch_torrent", return_value=torrent_bytes()) as fetch, \
+                     patch.object(app, "scan_local_releases", return_value={}):
+                    items = {"ABC-123": {"code": "ABC-123", "current": {
+                        "id": "100", "rank": [1, 0, 1], "hash": "oldhash", "state": "completed",
+                    }}} if existing else {}
+                    app.process_subscription({**subscription, "only_4k": only_4k}, {"sub": items},
+                                             {"mteam_token": "token"}, FakeDownloader(), [])
+                    expected_id = "102" if only_4k else "101"
+                    fetch.assert_called_once_with(expected_id, "token")
+                    self.assertEqual(items["ABC-123"]["pending" if existing else "current"]["id"], expected_id)
+                    if only_4k:
+                        detail.assert_called_once_with("102", "token")
+
+    def test_4k_filter_rejects_hd_or_conflicting_detail_before_torrent_download(self):
+        subscription = {"id": "sub", "performer": "Actress", "download_dir": self.directory.name,
+                        "only_4k": True, "uncensored_only": False}
+        for resolution in ("1080p", "4K"):
+            offer = {"id": "101", "name": "ABC-123", "resolution": resolution,
+                     "videoCodec": "x264", "hasChineseSubtitle": True}
+            with self.subTest(resolution=resolution), \
+                 patch.object(app, "mteam_json", return_value={"data": [offer]}), \
+                 patch.object(app, "mteam_detail", return_value={"performer": "Actress", "resolution": "1080p"}) as detail, \
+                 patch.object(app, "fetch_torrent") as fetch:
+                results = []
+                app.process_subscription(subscription, {}, {"mteam_token": "token"}, FakeDownloader(), results)
+                fetch.assert_not_called()
+                if resolution == "1080p":
+                    detail.assert_not_called()
+                else:
+                    self.assertEqual(results[0]["state"], "skipped")
+                    self.assertIn("未确认是 4K", results[0]["message"])
+
     def test_scrape_only_skips_subscription_search_and_updates_bound_local_metadata(self):
         root = Path(self.directory.name) / "scrape-only"
         root.mkdir()
@@ -3043,21 +3048,25 @@ class UpgradeTests(unittest.TestCase):
                     self.assertEqual(request.call_args.args[2]["keyword"], keyword)
                     self.assertEqual(request.call_args.args[2]["labelsNew"], ["AI破解"])
 
-    def test_subscription_check_collects_subtitles_with_no_search_results(self):
-        root = Path(self.directory.name) / "export-local-subtitles"
+    def test_subscription_check_leaves_former_subtitle_collection_untouched(self):
+        root = Path(self.directory.name) / "videos"
         root.mkdir()
         video = root / "ABC-123 1080p x264.mkv"
         video.touch()
         subtitle = root / "ABC-123 1080p x264.MT.zh-HK.srt"
         subtitle.write_text("Chinese subtitles", encoding="utf-8")
-        dest = Path(self.directory.name) / "collected-subtitles"
-        subscription = {"id": "export", "performer": "Actress", "keywords": "", "download_dir": str(root), "wash_enabled": True}
+        dest = root / "collected-subtitles"
+        dest.mkdir()
+        existing_copy = dest / "DEF-456.srt"
+        existing_copy.write_text("Previously exported", encoding="utf-8")
+        subscription = {"id": "sub", "performer": "Actress", "keywords": "", "download_dir": str(root), "wash_enabled": True}
         app.write_json(app.SUBSCRIPTIONS_FILE, [subscription])
-        records = {"export": {"ABC-123": {"local_files": {str(video): {"id": "1289514", "rank": [1, 1, 1], "metadata_complete": True}}}}}
-        settings = {"mteam_token": "token", "subtitle_collection_dir": str(dest)}
+        records = {"sub": {"ABC-123": {"local_files": {str(video): {"id": "1289514", "rank": [1, 1, 1], "metadata_complete": True}}}}}
+        settings = {"mteam_token": "token", "cleanup_orphan_sidecars": True, "subtitle_collection_dir": str(dest)}
         with patch.object(app, "mteam_search", return_value=[]), patch.object(app, "mteam_subtitle_download", side_effect=AssertionError("local subtitle already exists")):
             app.process_subscription(subscription, records, settings, FakeDownloader(), [])
-        self.assertEqual((dest / "ABC-123.srt").read_text(), "Chinese subtitles")
+        self.assertEqual([item.name for item in dest.iterdir()], [existing_copy.name])
+        self.assertEqual(existing_copy.read_text(encoding="utf-8"), "Previously exported")
         self.assertTrue(subtitle.exists())
 
     def test_non_chinese_local_video_checks_subtitles_even_when_search_returns_no_results(self):
@@ -4126,8 +4135,7 @@ class UpgradeTests(unittest.TestCase):
              patch.object(app, "scan_local_releases", return_value={"ABF-017": [local_item]}), \
              patch.object(app, "cache_local_file_mteam_metadata"), \
              patch.object(app, "_download_existing_local_subtitles"), \
-             patch.object(app, "index_subscription_videos"), \
-             patch.object(app, "collect_subscription_subtitles"):
+             patch.object(app, "index_subscription_videos", return_value=[]):
             app.process_subscription(subscription, records, {"mteam_token": "token"}, downloader, [])
         self.assertEqual(record["local_files"][str(video)]["id"], "1292971")
         self.assertEqual(local_item["rank"], [2, 2, 1])

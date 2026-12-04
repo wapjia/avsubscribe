@@ -68,6 +68,11 @@ CHECK_STOP_FILE = DATA_ROOT / "check-stop.json"
 MTEAM_REQUEST_STATE_FILE = DATA_ROOT / "mteam-request-state.json"
 MTEAM_REQUEST_LOCK_FILE = DATA_ROOT / "mteam-request.lock"
 LOG_LOCK_FILE = DATA_ROOT / "activity-log.lock"
+GITHUB_RELEASES_URL = "https://github.com/wapjia/avsubscribe/releases"
+GITHUB_LATEST_RELEASE_URL = GITHUB_RELEASES_URL + "/latest"
+GITHUB_RELEASE_CACHE_SECONDS = 6 * 60 * 60
+GITHUB_RELEASE_RETRY_SECONDS = 15 * 60
+GITHUB_RELEASE_VERSION = re.compile(re.escape(GITHUB_RELEASES_URL) + r"/tag/v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
 MTEAM_API_BASE = "https://api.m-team.cc/api"
 MTEAM_API_HOST = "api.m-team.cc"
 MTEAM_DOWNLOAD_DOMAINS = ("halomt.com", "manfuz.co")
@@ -94,7 +99,7 @@ LOCAL_MTEAM_RANK_VERSION = 3
 MTEAM_RANK_VERSION = 2
 VIDEO_EXTENSIONS = {".3gp", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".rmvb", ".strm", ".ts", ".vob", ".webm", ".wmv"}
 SUBTITLE_EXTENSIONS = {".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"}
-DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "subtitle_collection_dir": "", "log_retention_days": 15, "debug_mode": False}
+DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "log_retention_days": 15, "debug_mode": False}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,10})[- _.\u2010-\u2015]+(\d{2,8})(?!\d)", re.IGNORECASE)
 FC2_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2)[- _.\u2010-\u2015]?(PPV)[- _.\u2010-\u2015]+(\d{3,8})(?!\d)", re.IGNORECASE)
 EPISODE_CODE_RE = re.compile(r"S\d{1,2}E\d{1,3}-\d{3,4}", re.IGNORECASE)
@@ -204,7 +209,11 @@ class PerformerMismatchError(AppError):
     pass
 
 
-class NonChineseCandidateError(AppError):
+class CandidateFilterError(AppError):
+    pass
+
+
+class NonChineseCandidateError(CandidateFilterError):
     pass
 
 
@@ -1679,6 +1688,33 @@ def file_lock(lock_path=None):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+def get_app_update():
+    cache_file = DATA_ROOT / "app-update.json"
+    with file_lock(DATA_ROOT / "app-update.lock"):
+        try:
+            cached = read_json(cache_file, {})
+        except AppError:
+            cached = {}
+        version = cached.get("version", "")
+        unavailable = cached.get("unavailable", False)
+        next_check = cached.get("next_check", 0)
+        if not isinstance(next_check, (int, float)) or time.time() >= next_check:
+            request = urllib.request.Request(GITHUB_LATEST_RELEASE_URL, method="HEAD", headers={"User-Agent": APP_NAME})
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    match = GITHUB_RELEASE_VERSION.fullmatch(response.geturl())
+                unavailable = match is None
+                if match:
+                    version = match[1]
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                unavailable = True
+            interval = GITHUB_RELEASE_RETRY_SECONDS if unavailable else GITHUB_RELEASE_CACHE_SECONDS
+            write_json(cache_file, {"version": version, "unavailable": unavailable, "next_check": time.time() + interval})
+        return {"version": version, "unavailable": unavailable}
+
+
 def get_settings():
     settings = read_json(SETTINGS_FILE, {})
     downloader = {**DEFAULT_SETTINGS["downloader"], **settings.get("downloader", {})}
@@ -1795,16 +1831,6 @@ def save_settings(payload):
     log_retention_days = payload.get("log_retention_days", settings.get("log_retention_days", 15))
     if isinstance(log_retention_days, bool) or not isinstance(log_retention_days, int) or not 1 <= log_retention_days <= 365:
         raise AppError("日志保存时间须为 1 到 365 天。")
-    subtitle_collection_dir = payload.get("subtitle_collection_dir", settings.get("subtitle_collection_dir", ""))
-    if not isinstance(subtitle_collection_dir, str) or any(ord(char) < 32 or ord(char) == 127 for char in subtitle_collection_dir):
-        raise AppError("字幕汇总目录格式无效。")
-    subtitle_collection_dir = subtitle_collection_dir.strip()
-    if subtitle_collection_dir:
-        if not subtitle_collection_dir.startswith("/"):
-            raise AppError("字幕汇总目录须填写飞牛本地绝对路径。")
-        subtitle_collection_dir = posixpath.normpath(subtitle_collection_dir)
-        if subtitle_collection_dir == "/":
-            raise AppError("字幕汇总目录不能为文件系统根目录。")
     result = {
         "mteam_token": token.strip(),
         "azure_key": azure_key,
@@ -1843,7 +1869,6 @@ def save_settings(payload):
         "poster_watermark_position": str(payload.get(
             "poster_watermark_position", settings.get("poster_watermark_position", "top_left"),
         )),
-        "subtitle_collection_dir": subtitle_collection_dir,
         "log_retention_days": log_retention_days,
         "debug_mode": bool(payload.get("debug_mode", settings.get("debug_mode", False))),
     }
@@ -1861,6 +1886,9 @@ def save_settings(payload):
         with closing(connect_video_database()) as connection:
             with connection:
                 connection.execute("UPDATE local_video_covers SET poster_crop_version=0")
+    # Preserve the former export directory so orphan cleanup leaves existing copies alone.
+    if settings.get("subtitle_collection_dir"):
+        result["subtitle_collection_dir"] = settings["subtitle_collection_dir"]
     write_json(SETTINGS_FILE, result)
     prune_activity_logs(force=True)
     return public_settings(result)
@@ -1890,7 +1918,6 @@ def public_settings(settings=None):
         "poster_language_watermark_position": settings.get("poster_language_watermark_position", "top_left"),
         "poster_resolution_watermark_position": settings.get("poster_resolution_watermark_position", "top_left"),
         "poster_year_watermark_position": settings.get("poster_year_watermark_position", "top_left"),
-        "subtitle_collection_dir": settings.get("subtitle_collection_dir", ""),
         "log_retention_days": settings.get("log_retention_days", 15),
         "debug_mode": settings.get("debug_mode", False),
     }
@@ -2364,91 +2391,6 @@ def matching_video_sidecars(video_path, directory_entries):
             if stem == video_stem or stem.startswith(tuple(video_stem + separator for separator in (".", "_", "-", " ", "["))):
                 sidecars.append(item)
     return sidecars
-
-
-@measure_stage("subtitle")
-def collect_subscription_subtitles(rows, collection_dir, performer=""):
-    """Export .MT.-marked subtitle files for locally graded Chinese-subtitle videos."""
-    summary = {"copied": 0, "unchanged": 0, "failed": 0}
-    if not collection_dir:
-        return summary
-    candidates = {}
-    for row in rows:
-        code = normalize_code(row.get("code", ""))
-        if not code:
-            continue
-        for video in row.get("files", []):
-            rank = video.get("rank") or []
-            if len(rank) < 2 or rank[1] != 1:
-                continue
-            for source_path in video.get("subtitle_paths", []):
-                source = Path(source_path)
-                extension = source.suffix.casefold()
-                if extension not in SUBTITLE_EXTENSIONS or source.is_symlink() or ".mt." not in source.name.casefold():
-                    continue
-                try:
-                    if not source.is_file():
-                        continue
-                    stat = source.stat()
-                except OSError:
-                    summary["failed"] += 1
-                    continue
-                key = code + extension
-                candidate = (stat.st_mtime_ns, str(source), source)
-                if key not in candidates or candidate[:2] > candidates[key][:2]:
-                    candidates[key] = candidate
-    if not candidates:
-        return summary
-    destination = Path(collection_dir)
-    try:
-        destination.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        summary["failed"] += len(candidates)
-        log_event(f"字幕汇总失败，无法创建或访问目录 {destination}：{error}", level="warning", event="subtitle_collection_failed", subscription=performer)
-        return summary
-    for filename, (source_mtime, _path, source) in sorted(candidates.items()):
-        check_requested_stop()
-        target = destination / filename
-        temporary = destination / f".{filename}.tmp-{uuid.uuid4().hex}"
-        try:
-            if target.is_symlink():
-                raise OSError("目标文件为符号链接，已跳过")
-            if target.exists():
-                if not target.is_file():
-                    raise OSError("目标不是普通字幕文件")
-                target_stat = target.stat()
-                if source.samefile(target) or target_stat.st_mtime_ns > source_mtime:
-                    summary["unchanged"] += 1
-                    continue
-                same = target_stat.st_size == source.stat().st_size
-                if same:
-                    with source.open("rb") as source_stream, target.open("rb") as target_stream:
-                        while True:
-                            chunk = source_stream.read(64 * 1024)
-                            if chunk != target_stream.read(64 * 1024):
-                                same = False
-                                break
-                            if not chunk:
-                                break
-                if same:
-                    summary["unchanged"] += 1
-                    continue
-            shutil.copy2(source, temporary)
-            os.replace(temporary, target)
-            summary["copied"] += 1
-        except OSError as error:
-            summary["failed"] += 1
-            log_event(f"字幕汇总失败 {filename}：{error}", level="warning", event="subtitle_collection_failed", subscription=performer)
-        finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-    log_event(
-        f"字幕汇总：复制 {summary['copied']} 个，跳过 {summary['unchanged']} 个，失败 {summary['failed']} 个。目录：{destination}",
-        level="warning" if summary["failed"] else "info", event="subtitle_collection_completed", subscription=performer,
-    )
-    return summary
 
 
 def remove_local_releases(paths, download_dir, code, allowed_dirs=None):
@@ -3960,6 +3902,7 @@ def validate_subscription(payload, current=None):
             "wash_enabled": bool(payload.get("wash_enabled", current.get("wash_enabled", True) if current else True)),
             "skip_new_downloads": bool(payload.get("skip_new_downloads", (current or {}).get("skip_new_downloads", False))),
             "uncensored_only": bool(payload.get("uncensored_only", (current or {}).get("uncensored_only", True))),
+            "only_4k": bool(payload.get("only_4k", (current or {}).get("only_4k", False))),
             "exclude_non_chinese": bool(payload.get("exclude_non_chinese", (current or {}).get("exclude_non_chinese", True)))}
 
 
@@ -7226,7 +7169,6 @@ def repair_subscription_data(job, downloader=None):
     videos = scan_local_releases(subscription["download_dir"])
     rows = index_subscription_videos(subscription["id"], videos, records)
     write_json(RECORDS_FILE, all_records)
-    collect_subscription_subtitles(rows, settings.get("subtitle_collection_dir", ""), performer)
     image_results = job.setdefault("image_results", {})
     image_targets = {
         path: target for path, target in targets.items()
@@ -7731,6 +7673,11 @@ def allows_subscription_language(subscription, candidate):
     return not subscription.get("exclude_non_chinese", True) or (len(rank) > 1 and rank[1] in (1, 2))
 
 
+def allows_subscription_resolution(subscription, candidate):
+    rank = candidate.get("rank") or ()
+    return not subscription.get("only_4k", False) or bool(rank and rank[0] == 2)
+
+
 def candidate_sort_key(candidate):
     return local_wash_rank(candidate.get("rank")), candidate.get("seeders", 0), candidate.get("created", "")
 
@@ -7749,7 +7696,7 @@ def verified_candidate_language(candidate, detail):
     return candidate["rank"][1]
 
 
-def select_chinese_candidate(items, token):
+def select_chinese_candidate(items, token, *, only_4k=False):
     ordered = sorted(items, key=candidate_sort_key, reverse=True)
     eligible = [item for item in ordered if item["rank"][1] in (1, 2) or item.get("metadata_complete") is False]
     best = None
@@ -7757,17 +7704,19 @@ def select_chinese_candidate(items, token):
         check_requested_stop()
         try:
             if item.get("metadata_complete") is False:
-                candidate = enrich_candidate_from_detail(item, token)
+                candidate = enrich_candidate_from_detail(item, token, item.get("_mteam_detail"))
                 detail = candidate["_mteam_detail"]
             elif len(eligible) > 1 and item.get("metadata_complete") is True:
                 detail = item.get("_mteam_detail") or mteam_detail(item["id"], token)
-                candidate = {**item, "_mteam_detail": detail}
+                candidate = enrich_candidate_from_detail(item, token, detail) if only_4k else {**item, "_mteam_detail": detail}
             else:
                 candidate = item
                 detail = None
         except (MTeamRateLimitError, MTeamRequestInterrupted):
             raise
         except AppError:
+            continue
+        if only_4k and candidate["rank"][0] != 2:
             continue
         language = verified_candidate_language(item, detail) if detail is not None else item["rank"][1]
         if language in (1, 2):
@@ -8890,6 +8839,11 @@ def submit_candidate(subscription, candidate, token, downloader, item, *, minimu
     if not detail_contains_performer(detail, subscription["performer"]):
         raise PerformerMismatchError(f"M-Team 详情中未找到女优关键字“{subscription['performer']}”，已跳过 {candidate['code']}。")
     clean_candidate = {key: value for key, value in candidate.items() if not key.startswith("_")}
+    if subscription.get("only_4k"):
+        verified = enrich_candidate_from_detail(candidate, token, detail)
+        if not allows_subscription_resolution(subscription, verified):
+            raise CandidateFilterError(f"{code} · M-Team ID {candidate['id']}：详情核对后未确认是 4K，已跳过下载。")
+        clean_candidate["resolution"] = verified["resolution"]
     if subscription.get("exclude_non_chinese", True):
         language = verified_candidate_language(candidate, detail)
         if language not in (1, 2):
@@ -9165,6 +9119,30 @@ def filter_uncensored_release_candidates(items, keywords, token, performer="", s
     return accepted
 
 
+def filter_4k_release_candidates(items, settings, performer):
+    accepted = []
+    for candidate in items:
+        check_requested_stop()
+        detail = candidate.get("_mteam_detail")
+        resolution_rank = explicit_resolution_rank(candidate.get("resolution"))
+        if detail is not None or resolution_rank != candidate["rank"][0]:
+            try:
+                candidate = enrich_candidate_from_detail(candidate, settings["mteam_token"], detail)
+            except (MTeamRateLimitError, MTeamRequestInterrupted):
+                raise
+            except AppError as error:
+                log_debug(settings, f"{candidate['code']} 核对 4K 分辨率失败：{error}", performer)
+                continue
+        if candidate["rank"][0] == 2:
+            accepted.append(candidate)
+
+    skipped = len(items) - len(accepted)
+    if skipped:
+        log_event(f"仅下载4K影片：跳过 {skipped} 条非 4K 或分辨率未确认的候选。",
+                  event="mteam_4k_candidate_filter", subscription=performer)
+    return accepted
+
+
 def process_subscription(subscription, records, settings, downloader, results, refresh_existing_info=False,
                          local_scan_cache=None, local_task_cache=None, *, on_submission=None, deferred_subtitles=None):
     if deferred_subtitles is None:
@@ -9173,6 +9151,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
         local_task_cache = {}
     skip_new_downloads = subscription.get("skip_new_downloads", False)
     uncensored_only = subscription.get("uncensored_only", True)
+    only_4k = subscription.get("only_4k", False)
     subscriptions_by_id = {item.get("id"): item for item in list_subscriptions() if item.get("id")}
     subscriptions_by_id[subscription["id"]] = subscription
     subscription_records = records.setdefault(subscription["id"], {})
@@ -9243,6 +9222,8 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 candidate_results, settings.get("uncensored_keywords", ["LTX"]), settings["mteam_token"],
                 subscription["performer"], settings,
             )
+        if only_4k:
+            candidate_results = filter_4k_release_candidates(candidate_results, settings, subscription["performer"])
         if settings.get("freeleech_only"):
             submission_options["freeleech_gate"] = MTeamFreeleechGate(candidate_results, settings["mteam_token"])
     context = check_context()
@@ -9379,7 +9360,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
                     local_releases.setdefault(local_code, []).extend(items)
             candidate_generation = context.generation
         if subscription.get("exclude_non_chinese", True):
-            chosen = select_chinese_candidate(search_by_code[code], settings["mteam_token"])
+            chosen = select_chinese_candidate(search_by_code[code], settings["mteam_token"], only_4k=only_4k)
             if chosen is None:
                 excluded_language += 1
                 log_debug(settings, f"跳过 {code}：搜索结果未确认有中文版本。", subscription["performer"])
@@ -9510,6 +9491,9 @@ def process_subscription(subscription, records, settings, downloader, results, r
             excluded_language += 1
             log_debug(settings, f"跳过 {code}：核对后未确认有中文版本。", subscription["performer"])
             continue
+        if not allows_subscription_resolution(subscription, candidate):
+            log_debug(settings, f"跳过 {code}：详情核对后未确认是 4K。", subscription["performer"])
+            continue
         indexed_siblings = find_indexed_local_releases(code, subscription["id"])
         coappearance_releases = []
         if indexed_siblings:
@@ -9520,13 +9504,17 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 for sibling in indexed_siblings:
                     owner = subscriptions_by_id.get(sibling["subscription_id"])
                     if (owner and allows_subscription_language(owner, {"rank": shared_rank})
+                            and allows_subscription_resolution(owner, {"rank": shared_rank})
                             and detail_contains_performer(detail, owner.get("performer", ""))):
                         coappearance_releases.append({**sibling, "download_dir": owner["download_dir"]})
             except MTeamRateLimitError:
                 raise
             except AppError as error:
                 log_event(f"{code} 共演订阅版本核验失败，暂不纳入跨订阅洗版：{error}", level="warning", event="coappearance_rank_check_failed", subscription=subscription["performer"])
-        eligible_shared = [item for item in coappearance_releases if allows_subscription_language(subscription, item)]
+        eligible_shared = [
+            item for item in coappearance_releases
+            if allows_subscription_language(subscription, item) and allows_subscription_resolution(subscription, item)
+        ]
         if eligible_shared and not local_releases.get(code) and (record is None or record.get("current") is None):
             shared = max(eligible_shared, key=lambda item: (local_wash_rank(item["rank"]), item["mtime_ns"]))
             try:
@@ -9580,6 +9568,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
             if other_record.get("pending")
             and str(other_record["pending"].get("id", "")) == str(candidate.get("id", ""))
             and allows_subscription_language(subscription, other_record["pending"])
+            and allows_subscription_resolution(subscription, other_record["pending"])
         ), None)
         if shared_pending:
             shared_pending_ids = set(shared_pending.get("shared_subscription_ids") or [])
@@ -9599,7 +9588,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 if on_submission:
                     on_submission()
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "downloading", "message": pending.get("message", "已提交到下载器。")})
-            except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
+            except (PerformerMismatchError, CandidateFilterError, MTeamFreeleechDeferred) as error:
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
             except (MTeamRateLimitError, MTeamRequestInterrupted):
                 raise
@@ -9636,7 +9625,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
                     if on_submission:
                         on_submission()
                     results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "upgrading", "message": record["pending"]["message"]})
-                except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
+                except (PerformerMismatchError, CandidateFilterError, MTeamFreeleechDeferred) as error:
                     results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
                 except (MTeamRateLimitError, MTeamRequestInterrupted):
                     raise
@@ -9659,7 +9648,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
                 record.pop("retry_after", None)
                 if on_submission:
                     on_submission()
-            except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
+            except (PerformerMismatchError, CandidateFilterError, MTeamFreeleechDeferred) as error:
                 results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
             except (MTeamRateLimitError, MTeamRequestInterrupted):
                 raise
@@ -9774,7 +9763,7 @@ def process_subscription(subscription, records, settings, downloader, results, r
             if on_submission:
                 on_submission()
             results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "upgrading", "message": record["pending"]["message"]})
-        except (PerformerMismatchError, NonChineseCandidateError, MTeamFreeleechDeferred) as error:
+        except (PerformerMismatchError, CandidateFilterError, MTeamFreeleechDeferred) as error:
             results.append({"subscription": subscription["performer"], "code": code, "title": candidate["title"], "state": "skipped", "message": str(error)})
         except (MTeamRateLimitError, MTeamRequestInterrupted):
             raise
@@ -9838,7 +9827,6 @@ def process_subscription(subscription, records, settings, downloader, results, r
     if context is not None and own_scan_key not in context.scans:
         own_local_releases = scan_local_releases(subscription["download_dir"])
     rows = index_subscription_videos(subscription["id"], own_local_releases, subscription_records)
-    collect_subscription_subtitles(rows, settings.get("subtitle_collection_dir", ""), subscription["performer"])
     if rows:
         log_event("正在同步本地封面、截图和 NFO。", event="local_artwork_sync_started", subscription=subscription["performer"])
     sync_subscription_covers(subscription, rows, records, settings)
@@ -10387,6 +10375,8 @@ def handle_request():
             result = public_settings()
         elif path == "/api/settings" and method == "POST":
             result = save_settings(read_body())
+        elif path == "/api/app-update" and method == "GET":
+            result = get_app_update()
         elif path == "/api/poster-watermark-preview" and method == "GET":
             image = render_poster_watermark_preview(os.environ.get("QUERY_STRING", ""))
             emit("200 OK", "image/png", image)

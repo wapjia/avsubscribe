@@ -303,6 +303,34 @@ function useSystemBrowser(link) {
   });
 }
 
+async function checkAppUpdate() {
+  const status = $("#app-update-status");
+  const dot = $("#app-update-dot");
+  const link = $("#app-update-link");
+  const versionPattern = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/;
+  if (!versionPattern.test(APP_VERSION)) {
+    status.textContent = "安装版支持检查更新。";
+    return;
+  }
+  try {
+    const release = await api("/api/app-update");
+    const latest = release.version || "";
+    const currentParts = APP_VERSION.split(".").map(Number);
+    const latestParts = versionPattern.test(latest) ? latest.split(".").map(Number) : currentParts;
+    const changed = latestParts.findIndex((part, index) => part !== currentParts[index]);
+    const hasUpdate = changed !== -1 && latestParts[changed] > currentParts[changed];
+    dot.hidden = !hasUpdate;
+    $("#brand-menu-toggle").setAttribute("aria-label", hasUpdate ? `外观与更新，有新版本 v${latest}` : "外观与更新");
+    status.textContent = hasUpdate ? `新版本 v${latest} 已发布`
+      : release.unavailable || !latest ? "暂时无法检查更新。" : "已是最新版本";
+    link.hidden = !hasUpdate;
+    if (hasUpdate) link.href = `https://github.com/wapjia/avsubscribe/releases/tag/v${latest}`;
+    else link.removeAttribute("href");
+  } catch {
+    if (dot.hidden) status.textContent = "暂时无法检查更新。";
+  }
+}
+
 function renderNumber(cell, code, mteamId, subtitle = "", loadSubtitle = null) {
   const id = String(mteamId || "");
   if (!/^\d+$/.test(id)) {
@@ -2099,14 +2127,13 @@ const LOG_EVENT_LABELS = {
   downloader_query_started: "下载器", downloader_query_completed: "下载器",
   local_scan_started: "本地扫描", local_scan_completed: "本地扫描",
   mteam_search_started: "M-Team 搜索", mteam_search_completed: "M-Team 搜索",
-  mteam_vr_candidate_filter: "M-Team 搜索",
+  mteam_vr_candidate_filter: "M-Team 搜索", mteam_4k_candidate_filter: "M-Team 搜索",
   retry_waiting: "限流等待", waiting_retry: "限流等待", retry_resuming: "继续检查", rate_limited: "限流",
   debug_decision: "检查依据", debug_performance: "性能统计", release: "资源处理", duplicate_task: "已有任务",
   debug_http_response: "接口响应", debug_artwork: "本地资料",
   subtitle_download_completed: "字幕", subtitle_download_failed: "字幕",
   subtitle_not_found: "字幕", subtitle_directory_unavailable: "字幕",
   subtitle_id_missing: "字幕", subtitle_metadata_failed: "字幕",
-  subtitle_collection_completed: "字幕汇总", subtitle_collection_failed: "字幕汇总",
   local_video_info_refreshed: "本地视频", mteam_id_backfill: "M-Team ID",
   local_cover_sync: "封面", local_cover_cleanup_completed: "封面", local_cover_cleanup_failed: "封面",
   local_screenshot_sync: "截图", local_screenshot_cleanup_failed: "截图",
@@ -2900,6 +2927,7 @@ function openSubscription(item = null, initialPerformer = "") {
   $("#download-dir").value = item?.download_dir || "";
   $("#exclude-non-chinese").checked = item?.exclude_non_chinese !== false;
   $("#uncensored-only").checked = item?.uncensored_only !== false;
+  $("#only-4k").checked = Boolean(item?.only_4k);
   $("#skip-new-downloads").checked = Boolean(item?.skip_new_downloads);
   $("#wash-enabled").checked = item?.wash_enabled !== false;
   blacklistNumbers = [...(item?.blacklist || [])];
@@ -2925,6 +2953,7 @@ async function saveSubscription(event) {
     download_dir: $("#download-dir").value.trim(), wash_enabled: $("#wash-enabled").checked,
     exclude_non_chinese: $("#exclude-non-chinese").checked,
     uncensored_only: $("#uncensored-only").checked,
+    only_4k: $("#only-4k").checked,
     skip_new_downloads: $("#skip-new-downloads").checked,
     blacklist: [...blacklistNumbers]
   };
@@ -3060,7 +3089,6 @@ async function loadSettings() {
   $("#poster-resolution-watermark-position").value = settings.poster_resolution_watermark_position || settings.poster_watermark_position || "top_left";
   $("#poster-year-watermark-position").value = settings.poster_year_watermark_position || settings.poster_watermark_position || "top_left";
   renderPosterWatermarkPreview();
-  $("#subtitle-collection-dir").value = settings.subtitle_collection_dir || "";
   renderAzureSettings(settings);
   $("#debug-mode").checked = Boolean(settings.debug_mode);
   $("#log-retention-days").value = settings.log_retention_days || 15;
@@ -3159,7 +3187,6 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     poster_language_watermark_position: $("#poster-language-watermark-position").value,
     poster_resolution_watermark_position: $("#poster-resolution-watermark-position").value,
     poster_year_watermark_position: $("#poster-year-watermark-position").value,
-    subtitle_collection_dir: $("#subtitle-collection-dir").value.trim(),
     azure_region: $("#azure-region").value.trim(),
     clear_azure_key: clearAzureKey,
     debug_mode: $("#debug-mode").checked,
@@ -3191,7 +3218,6 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     $("#poster-resolution-watermark-position").value = settings.poster_resolution_watermark_position || "top_left";
     $("#poster-year-watermark-position").value = settings.poster_year_watermark_position || "top_left";
     renderPosterWatermarkPreview();
-    $("#subtitle-collection-dir").value = settings.subtitle_collection_dir || "";
     renderAzureSettings(settings);
     $("#debug-mode").checked = Boolean(settings.debug_mode);
     $("#mteam-request-interval").value = settings.mteam_request_interval_seconds;
@@ -3455,6 +3481,9 @@ $("#toggle-token").addEventListener("click", (event) => {
   event.currentTarget.title = input.type === "password" ? "显示令牌" : "隐藏令牌";
 });
 
+useSystemBrowser($("#app-update-link"));
+void checkAppUpdate();
+window.setInterval(checkAppUpdate, 60 * 60 * 1000);
 loadSettings().catch((error) => toast(error.message, true));
 refresh();
 window.setInterval(refresh, 5000);

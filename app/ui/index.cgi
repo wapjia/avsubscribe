@@ -20,6 +20,7 @@ case "$REL_PATH" in
   /poster-labels/preview-poster.png) FILE="${REL_PATH#/}" ;;
   /poster-labels/preview-badge-external.png|/poster-labels/preview-badge-embedded.png|/poster-labels/preview-badge-4k.png|/poster-labels/preview-badge-1080p.png|/poster-labels/preview-badge-year.png) FILE="${REL_PATH#/}" ;;
   /app.js) FILE="app.js" ;;
+  /theme.js) FILE="theme.js" ;;
   /version.js) FILE="version.js" ;;
   /log-utils.mjs) FILE="log-utils.mjs" ;;
   /repair-status.mjs) FILE="repair-status.mjs" ;;

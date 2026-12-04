@@ -12,7 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_OUTPUT = ROOT / "AVSubscribe-app.tgz"
 FPK_OUTPUT = ROOT / "AVSubscribe.fpk"
 MANIFEST_FILE = ROOT / "manifest"
-ICON_DIR = ROOT / "assets"
+ICON_FILES = {
+    64: ROOT / "assets" / "app-icon-64.png",
+    256: ROOT / "app" / "www" / "app-icon.png",
+}
 
 
 def bump_version(version):
@@ -25,7 +28,7 @@ def bump_version(version):
 
 
 def png_icon(size):
-    path = ICON_DIR / f"app-icon-{size}.png"
+    path = ICON_FILES[size]
     data = path.read_bytes()
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 24:
         raise ValueError(f"Invalid PNG icon: {path}")
@@ -72,17 +75,17 @@ def main():
             relative = path.relative_to(ROOT / "app").as_posix()
             mode = 0o755 if relative in {"bin/app.py", "ui/index.cgi"} else 0o644
             app_entries.append((relative, versioned_app_asset(relative, path.read_bytes(), version), mode))
+    mini_icon = png_icon(64)
+    icon = png_icon(256)
     app_entries.extend([
-        ("ui/images/icon_64.png", png_icon(64), 0o644),
-        ("ui/images/icon_256.png", png_icon(256), 0o644),
+        ("ui/images/icon_64.png", mini_icon, 0o644),
+        ("ui/images/icon_256.png", icon, 0o644),
     ])
     app_dirs = [path.relative_to(ROOT / "app").as_posix() for path in (ROOT / "app").rglob("*") if path.is_dir() and "__pycache__" not in path.parts]
     app_dirs.append("ui/images")
     app_tgz = tar_bytes(app_entries, app_dirs)
     APP_OUTPUT.write_bytes(app_tgz)
 
-    icon = png_icon(256)
-    mini_icon = png_icon(64)
     source_manifest = source_manifest[:version_match.start(1)] + version + source_manifest[version_match.end(1):]
     packaged_manifest = source_manifest + f"\nchecksum              = {hashlib.md5(app_tgz).hexdigest()}\n"
     root_entries = [("app.tgz", app_tgz, 0o644), ("manifest", packaged_manifest.encode(), 0o644),
