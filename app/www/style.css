@@ -286,6 +286,8 @@ body.log-fullscreen-open { overflow: hidden; }
 .local-wash-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--border, #e5ebe9); }
 .local-wash-row .schedule-note { max-width: 680px; line-height: 1.5; }
 .settings-page-head { position: sticky; top: 0; z-index: 4; padding: 12px 0; background: var(--page, #f4f6f5); }
+.settings-page-actions { display: flex; align-items: center; gap: 8px; }
+.settings-page-actions a { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; white-space: nowrap; }
 .settings-group { margin-top: 14px; padding: 17px 20px 8px; border: 1px solid var(--border, #dce6e2); border-radius: 9px; background: var(--surface, #fff); box-shadow: 0 1px 3px var(--card-shadow, #1d3b3510); }
 .settings-group-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border, #edf1ef); }
 .settings-group-heading h3 { margin: 0; color: var(--text, #263b38); font-size: 14px; font-weight: 700; }

@@ -673,8 +673,9 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         clock = 100
         latest_release = FakeResponse()
         latest_release.geturl = lambda: app.GITHUB_RELEASES_URL + "/tag/v1.3.100"
+        rate_limited = urllib.error.HTTPError(app.GITHUB_RELEASE_API_URL, 403, "Forbidden", {}, io.BytesIO())
         with patch.object(app.time, "time", side_effect=lambda: clock), \
-             patch.object(app.urllib.request, "urlopen", side_effect=[latest_release, TimeoutError()]) as request:
+             patch.object(app.urllib.request, "urlopen", side_effect=[latest_release, TimeoutError(), rate_limited]) as request:
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
             self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": False})
             request.assert_called_once()
@@ -686,10 +687,20 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
             self.assertEqual(first_request.get_header("Cache-control"), "no-cache")
             self.assertIsNone(first_request.get_header("Authorization"))
             clock += app.GITHUB_RELEASE_CACHE_SECONDS
-            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
-            self.assertEqual(app.get_app_update(), {"version": "1.3.100", "unavailable": True})
-            self.assertEqual(request.call_count, 2)
-            self.assertNotEqual(request.call_args.args[0].full_url, first_request.full_url)
+            cached = {"version": "1.3.100", "unavailable": True,
+                      "detail": "github.com 请求超时；api.github.com HTTP 403"}
+            self.assertEqual(app.get_app_update(), cached)
+            self.assertEqual(app.get_app_update(), cached)
+            self.assertEqual(request.call_count, 3)
+            self.assertNotEqual(request.call_args_list[1].args[0].full_url, first_request.full_url)
+
+    def test_app_update_falls_back_to_github_api_when_head_fails(self):
+        response = FakeResponse(b'{"tag_name":"v1.3.38","draft":false,"prerelease":false}')
+        blocked = urllib.error.HTTPError(app.GITHUB_LATEST_RELEASE_URL, 405, "Method Not Allowed", {}, io.BytesIO())
+        with patch.object(app.urllib.request, "urlopen", side_effect=[blocked, response]) as request:
+            self.assertEqual(app.get_app_update(), {"version": "1.3.38", "unavailable": False})
+            self.assertEqual([call.args[0].get_method() for call in request.call_args_list], ["HEAD", "GET"])
+            self.assertTrue(request.call_args.args[0].full_url.startswith(app.GITHUB_RELEASE_API_URL + "?"))
 
     def test_app_update_replaces_legacy_cache_and_manual_check_bypasses_fresh_cache(self):
         cache_file = self.test_root / "app-update.json"
@@ -714,8 +725,11 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
                 (self.test_root / "app-update.json").unlink(missing_ok=True)
                 reply = FakeResponse()
                 reply.geturl = lambda: url
-                with patch.object(app.urllib.request, "urlopen", return_value=reply):
-                    self.assertEqual(app.get_app_update(), {"version": "", "unavailable": True})
+                api_reply = FakeResponse(b'{"tag_name":"v1.3.99","prerelease":true}')
+                with patch.object(app.urllib.request, "urlopen", side_effect=[reply, api_reply]):
+                    result = app.get_app_update()
+                    self.assertEqual(result["version"], "")
+                    self.assertTrue(result["unavailable"])
 
     def test_subscription_create_and_edit_ensure_download_directories_exist(self):
         actual_directory = self.test_root / "actual" / "subscription"

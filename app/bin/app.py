@@ -13,7 +13,9 @@ import posixpath
 import re
 import shutil
 import signal
+import socket
 import sqlite3
+import ssl
 import stat
 import sys
 import tempfile
@@ -70,9 +72,10 @@ MTEAM_REQUEST_LOCK_FILE = DATA_ROOT / "mteam-request.lock"
 LOG_LOCK_FILE = DATA_ROOT / "activity-log.lock"
 GITHUB_RELEASES_URL = "https://github.com/wapjia/avsubscribe/releases"
 GITHUB_LATEST_RELEASE_URL = GITHUB_RELEASES_URL + "/latest"
+GITHUB_RELEASE_API_URL = "https://api.github.com/repos/wapjia/avsubscribe/releases/latest"
 GITHUB_RELEASE_CACHE_SECONDS = 15 * 60
 GITHUB_RELEASE_RETRY_SECONDS = 5 * 60
-GITHUB_RELEASE_VERSION = re.compile(re.escape(GITHUB_RELEASES_URL) + r"/tag/v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
+GITHUB_RELEASE_TAG = re.compile(r"v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
 MTEAM_API_BASE = "https://api.m-team.cc/api"
 MTEAM_API_HOST = "api.m-team.cc"
 MTEAM_DOWNLOAD_DOMAINS = ("halomt.com", "manfuz.co")
@@ -1688,6 +1691,45 @@ def file_lock(lock_path=None):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+def fetch_github_release_version():
+    failures = []
+    for url, method in ((GITHUB_LATEST_RELEASE_URL, "HEAD"), (GITHUB_RELEASE_API_URL, "GET")):
+        host = urllib.parse.urlsplit(url).hostname
+        request = urllib.request.Request(
+            f"{url}?check={time.time_ns()}", method=method,
+            headers={"User-Agent": APP_NAME, "Cache-Control": "no-cache"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if method == "HEAD":
+                    final_url = urllib.parse.urlsplit(response.geturl())._replace(query="", fragment="").geturl()
+                    tag = final_url.removeprefix(GITHUB_RELEASES_URL + "/tag/")
+                else:
+                    payload = json.loads(response.read(256 * 1024))
+                    if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
+                        raise ValueError("Unexpected release response")
+                    tag = str(payload.get("tag_name", ""))
+            if match := GITHUB_RELEASE_TAG.fullmatch(tag):
+                return match[1], ""
+            failures.append(f"{host} 未返回正式版本")
+        except urllib.error.HTTPError as error:
+            failures.append(f"{host} HTTP {error.code}")
+            error.close()
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if isinstance(reason, TimeoutError):
+                failures.append(f"{host} 请求超时")
+            elif isinstance(reason, socket.gaierror):
+                failures.append(f"{host} DNS 解析失败")
+            elif isinstance(reason, ssl.SSLError):
+                failures.append(f"{host} TLS 连接失败")
+            elif isinstance(reason, ValueError):
+                failures.append(f"{host} 响应无法识别")
+            else:
+                failures.append(f"{host} 连接失败")
+    return "", "；".join(failures)
+
+
 def get_app_update(*, force=False):
     cache_file = DATA_ROOT / "app-update.json"
     with file_lock(DATA_ROOT / "app-update.lock"):
@@ -1697,27 +1739,21 @@ def get_app_update(*, force=False):
             cached = {}
         version = cached.get("version", "")
         unavailable = cached.get("unavailable", False)
+        detail = cached.get("detail", "")
         next_check = cached.get("next_check", 0)
         # Expire caches written with the former six-hour lifetime on upgrade.
         valid_cache = isinstance(next_check, (int, float)) and 0 < next_check - time.time() <= GITHUB_RELEASE_CACHE_SECONDS
         if force or not valid_cache:
-            request = urllib.request.Request(
-                f"{GITHUB_LATEST_RELEASE_URL}?check={time.time_ns()}", method="HEAD",
-                headers={"User-Agent": APP_NAME, "Cache-Control": "no-cache"},
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    match = GITHUB_RELEASE_VERSION.fullmatch(response.geturl())
-                unavailable = match is None
-                if match:
-                    version = match[1]
-            except (OSError, ValueError, http.client.HTTPException) as error:
-                if isinstance(error, urllib.error.HTTPError):
-                    error.close()
-                unavailable = True
+            latest, detail = fetch_github_release_version()
+            version = latest or version
+            unavailable = not latest
             interval = GITHUB_RELEASE_RETRY_SECONDS if unavailable else GITHUB_RELEASE_CACHE_SECONDS
-            write_json(cache_file, {"version": version, "unavailable": unavailable, "next_check": time.time() + interval})
-        return {"version": version, "unavailable": unavailable}
+            write_json(cache_file, {"version": version, "unavailable": unavailable, "detail": detail,
+                                    "next_check": time.time() + interval})
+        result = {"version": version, "unavailable": unavailable}
+        if unavailable and detail:
+            result["detail"] = detail
+        return result
 
 
 def get_settings():

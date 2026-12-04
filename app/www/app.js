@@ -12,6 +12,8 @@ const taskQueueContent = $("#task-queue-content");
 const form = $("#subscription-form");
 const appVersionButton = $("#app-version");
 const appUpdatePanel = $("#app-update-panel");
+const githubReleasesUrl = "https://github.com/wapjia/avsubscribe/releases";
+const githubReleaseVersion = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/;
 let appUpdateRequest = null;
 let subscriptions = [];
 let activity = [];
@@ -306,13 +308,29 @@ function useSystemBrowser(link) {
   });
 }
 
+async function browserReleaseVersion() {
+  try {
+    const endpoint = "https://api.github.com/repos/wapjia/avsubscribe/releases/latest";
+    const response = await fetch(`${endpoint}?check=${Date.now()}`, {
+      credentials: "omit", signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return "";
+    const release = await response.json();
+    const tag = release.tag_name || "";
+    if (release.draft || release.prerelease || !tag.startsWith("v")) return "";
+    const version = tag.slice(1);
+    return githubReleaseVersion.test(version) ? version : "";
+  } catch {
+    return "";
+  }
+}
+
 async function checkAppUpdate({ force = false } = {}) {
   if (appUpdateRequest && (!force || appUpdateRequest.force)) return;
   const status = $("#app-update-status");
   const dot = $("#app-update-dot");
   const link = $("#app-update-link");
-  const versionPattern = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/;
-  if (!versionPattern.test(APP_VERSION)) {
+  if (!githubReleaseVersion.test(APP_VERSION)) {
     status.textContent = "安装版支持检查更新。";
     return;
   }
@@ -321,21 +339,32 @@ async function checkAppUpdate({ force = false } = {}) {
   const previousStatus = status.textContent;
   if (force) status.textContent = "正在检查更新…";
   try {
-    const release = await api("/api/app-update", { method: force ? "POST" : "GET" });
+    let release = await api("/api/app-update", { method: force ? "POST" : "GET" }).catch(() => ({
+      unavailable: true, detail: "飞牛未返回检查结果",
+    }));
     if (appUpdateRequest !== request) return;
-    const latest = release.version || "";
+    if (release.unavailable) {
+      const version = await browserReleaseVersion();
+      if (version) release = { version, unavailable: false };
+    }
+    if (appUpdateRequest !== request) return;
+    const latest = githubReleaseVersion.test(release.version || "") ? release.version : "";
     const currentParts = APP_VERSION.split(".").map(Number);
-    const latestParts = versionPattern.test(latest) ? latest.split(".").map(Number) : currentParts;
+    const latestParts = latest ? latest.split(".").map(Number) : currentParts;
     const changed = latestParts.findIndex((part, index) => part !== currentParts[index]);
     const hasUpdate = changed !== -1 && latestParts[changed] > currentParts[changed];
     dot.hidden = !hasUpdate;
     const updateHint = hasUpdate ? `有新版本 v${latest}，点击检查更新` : "检查更新";
     appVersionButton.title = updateHint;
     appVersionButton.setAttribute("aria-label", `v${APP_VERSION}，${updateHint}`);
-    status.textContent = hasUpdate ? `新版本 v${latest} 已发布`
-      : release.unavailable || !latest ? "暂时无法检查更新。" : "已是最新版本";
-    link.hidden = !hasUpdate;
-    if (hasUpdate) link.href = `https://github.com/wapjia/avsubscribe/releases/tag/v${latest}`;
+    const unavailable = release.unavailable || !latest;
+    status.textContent = unavailable
+      ? `暂时无法检查更新。${latest ? `上次查到 v${latest}。` : ""}${release.detail ? `${release.detail}。` : ""}`
+      : hasUpdate ? `新版本 v${latest} 已发布` : "已是最新版本";
+    link.hidden = !hasUpdate && !unavailable;
+    link.textContent = unavailable ? "查看 GitHub 发布页" : "前往 GitHub 下载";
+    if (unavailable) link.href = `${githubReleasesUrl}/latest`;
+    else if (hasUpdate) link.href = `${githubReleasesUrl}/tag/v${latest}`;
     else link.removeAttribute("href");
   } catch {
     if (appUpdateRequest === request) status.textContent = dot.hidden ? "暂时无法检查更新。" : previousStatus;
@@ -3500,6 +3529,7 @@ $("#toggle-token").addEventListener("click", (event) => {
 });
 
 useSystemBrowser($("#app-update-link"));
+useSystemBrowser($("#settings-github-link"));
 appVersionButton.addEventListener("click", () => {
   showAppUpdatePanel(true);
   void checkAppUpdate({ force: true });
