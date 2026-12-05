@@ -8,6 +8,7 @@ const mobileLayout = window.matchMedia("(max-width: 760px)");
 const fnosApp = new TrimApp();
 const dialog = $("#subscription-dialog");
 const taskQueueDialog = $("#task-queue-dialog");
+const mobileSubscriptionDialog = $("#mobile-subscription-dialog");
 const taskQueueContent = $("#task-queue-content");
 const form = $("#subscription-form");
 const appVersionButton = $("#app-version");
@@ -17,6 +18,7 @@ const githubReleaseVersion = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/;
 let appUpdateRequest = null;
 let subscriptions = [];
 let activity = [];
+let recentVideos = [];
 let logEntries = [];
 const expandedResponseLogs = new Set();
 const submittingChecks = new Set();
@@ -85,6 +87,7 @@ let taskQueueDrag = null;
 let savingTaskQueueOrder = false;
 let refreshInFlight = false;
 let activityRefreshInFlight = false;
+let recentVideosRefreshInFlight = false;
 let subscriptionRefreshInFlight = false;
 let subscriptionRevision = 0;
 let logsLoaded = false;
@@ -96,6 +99,7 @@ let lastLogScopeKey = "";
 let logViewportFillScheduled = false;
 let lastSubscriptionRefresh = 0;
 let lastActivityRefresh = 0;
+let lastRecentVideosRefresh = 0;
 let lastLogId = 0;
 const LOG_PAGE_SIZE = 200;
 let blacklistNumbers = [];
@@ -607,7 +611,27 @@ async function openGalleryImage(button, localPath) {
   }
 }
 
-function appendGalleryImage(label, url, lazy, localPath) {
+async function openGalleryVideo(button, videoPath) {
+  const load = coverGalleryLoad;
+  coverOpenMessage.hidden = true;
+  button.disabled = true;
+  try {
+    if (fnosApp.isWeb && (fnosApp.isStandaloneWeb || window.parent === window)) {
+      throw new Error("请在飞牛客户端中打开视频。");
+    }
+    if (!videoPath) throw new Error("没有可播放的视频文件。");
+    await fnosApp.openFile(videoPath);
+  } catch (error) {
+    if (coverDialog.open && load === coverGalleryLoad) {
+      coverOpenMessage.textContent = `无法用飞牛播放视频：${error.message || error}`;
+      coverOpenMessage.hidden = false;
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function appendGalleryImage(label, url, lazy, localPath, videoPath = "") {
   const figure = document.createElement("figure");
   const caption = document.createElement("figcaption");
   if (!url) {
@@ -617,7 +641,11 @@ function appendGalleryImage(label, url, lazy, localPath) {
     coverGalleryImages.append(figure);
     return;
   }
-  const button = makeButton("", "gallery-image", (event) => openGalleryImage(event.currentTarget, localPath), `用飞牛打开${label}`);
+  const action = videoPath
+    ? (event) => openGalleryVideo(event.currentTarget, videoPath)
+    : (event) => openGalleryImage(event.currentTarget, localPath);
+  const buttonTitle = videoPath ? "播放影片" : `用飞牛打开${label}`;
+  const button = makeButton("", `gallery-image${videoPath ? " gallery-video-play" : ""}`, action, buttonTitle);
   button.setAttribute("aria-label", button.title);
   const image = document.createElement("img");
   image.alt = "";
@@ -630,6 +658,14 @@ function appendGalleryImage(label, url, lazy, localPath) {
   });
   image.src = url;
   button.append(image);
+  if (videoPath) {
+    const playIcon = document.createElement("span");
+    playIcon.className = "gallery-play-icon";
+    playIcon.setAttribute("aria-hidden", "true");
+    playIcon.textContent = "▶";
+    button.append(playIcon);
+    caption.textContent = `${label} · 点击播放`;
+  }
   figure.append(button, caption);
   coverGalleryImages.append(figure);
 }
@@ -669,7 +705,7 @@ function appendGalleryMetadata(metadata) {
   coverGalleryImages.append(details);
 }
 
-async function openCoverViewer(code, url, subscriptionId, coverPathKey) {
+async function openCoverViewer(code, url, subscriptionId, coverPathKey, videoPath = "") {
   const load = ++coverGalleryLoad;
   $("#cover-title").textContent = code;
   coverOpenMessage.hidden = true;
@@ -688,7 +724,7 @@ async function openCoverViewer(code, url, subscriptionId, coverPathKey) {
 
   const galleryRequest = api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos/${encodeURIComponent(code)}/gallery`);
   const coverPath = coverPathKey ? galleryRequest.then((gallery) => gallery[coverPathKey], () => "") : "";
-  appendGalleryImage("封面", url, false, coverPath);
+  appendGalleryImage("封面", url, false, coverPath, videoPath);
   try {
     const { screenshots, metadata } = await galleryRequest;
     if (!coverDialog.open || load !== coverGalleryLoad) return;
@@ -857,22 +893,44 @@ function addBlacklistNumber() {
 
 function renderSubscriptions() {
   const list = $("#subscription-menu");
-  const mobilePicker = $("#mobile-subscription-picker");
+  const mobilePickerLabel = $("#mobile-subscription-label");
+  const mobileOptions = $("#mobile-subscription-options");
   subscriptionAvatarObserver?.disconnect();
   if (list.contains(actressProfileAnchor)) hideActressProfile();
   list.replaceChildren();
-  mobilePicker.replaceChildren();
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = subscriptions.length ? `选择订阅（${subscriptions.length}）` : "暂无订阅";
-  mobilePicker.append(placeholder);
+  mobileOptions.replaceChildren();
+  const dashboardOption = document.createElement("button");
+  dashboardOption.type = "button";
+  dashboardOption.className = `mobile-subscription-option${activeView === "all" ? " selected" : ""}`;
+  dashboardOption.dataset.subscriptionId = "";
+  dashboardOption.setAttribute("role", "option");
+  dashboardOption.setAttribute("aria-selected", String(activeView === "all"));
+  dashboardOption.innerHTML = '<span class="mobile-subscription-option-name">仪表台</span><span class="mobile-subscription-option-mark" aria-hidden="true">✓</span>';
+  mobileOptions.append(dashboardOption);
   for (const item of subscriptions) {
-    const option = document.createElement("option");
-    option.value = item.id;
-    option.textContent = `${item.performer} (${Number(item.video_count) || 0})`;
-    mobilePicker.append(option);
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = `mobile-subscription-option${activeView === "subscription" && selectedSubscriptionId === item.id ? " selected" : ""}`;
+    option.dataset.subscriptionId = item.id;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(activeView === "subscription" && selectedSubscriptionId === item.id));
+    const name = document.createElement("span");
+    name.className = "mobile-subscription-option-name";
+    name.textContent = item.performer;
+    const count = document.createElement("span");
+    count.className = "mobile-subscription-option-count";
+    count.textContent = `${Number(item.video_count) || 0}`;
+    const mark = document.createElement("span");
+    mark.className = "mobile-subscription-option-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = "✓";
+    option.append(name, count, mark);
+    mobileOptions.append(option);
   }
-  mobilePicker.value = selectedSubscriptionId;
+  const selected = subscriptions.find((item) => item.id === selectedSubscriptionId);
+  mobilePickerLabel.textContent = selected
+    ? `${selected.performer} · ${Number(selected.video_count) || 0} 部`
+    : subscriptions.length ? `选择订阅 · ${subscriptions.length}` : "暂无订阅";
   if (!subscriptions.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -1537,6 +1595,7 @@ function renderPage() {
   $("#settings-view").hidden = !settings;
   $("#actresses-view").hidden = !actressPage;
   $("#subscription-view").hidden = settings || all || actressPage;
+  $("#dashboard-recent").hidden = !all;
   $("#dashboard-activity").hidden = !all;
   $("#mobile-subscription-bar").hidden = settings || actressPage;
   $("#log-section").hidden = settings || actressPage;
@@ -1703,7 +1762,7 @@ function galleryThumbnail(item, subscriptionId) {
       ? displayed
       : [...covers, poster].find((url) => url && !failed.has(url)) || "";
     const pathKey = coverUrl === localCover ? "cover_path" : coverUrl === poster ? "poster_path" : "";
-    openCoverViewer(item.code, coverUrl, subscriptionId, pathKey);
+    openCoverViewer(item.code, coverUrl, subscriptionId, pathKey, item.files?.[0]?.path || "");
   });
   return thumbnail;
 }
@@ -2822,6 +2881,7 @@ async function refresh() {
   if (taskQueueDialog.open) void refreshTaskQueue();
   void refreshSubscriptions();
   void refreshDownloadActivity();
+  void refreshRecentVideos();
   if (activeView === "actresses" && actressPagesLoaded <= 1 && !actressLoadError && !actressSearchTimer
     && !actressEditorIsActive() && Date.now() - lastActressesRefresh >= 60000) {
     void loadActresses({ background: true });
@@ -2882,6 +2942,77 @@ async function refreshDownloadActivity() {
     // Keep the last list while the activity endpoint is unavailable.
   } finally {
     activityRefreshInFlight = false;
+  }
+}
+
+function renderRecentVideos() {
+  const container = $("#recent-videos");
+  const count = $("#recent-count");
+  if (!container || !count) return;
+  container.replaceChildren();
+  count.textContent = recentVideos.length ? `${recentVideos.length} 部` : "";
+  if (!recentVideos.length) {
+    const empty = document.createElement("p");
+    empty.className = "recent-empty";
+    empty.textContent = "暂无已下载影片";
+    container.append(empty);
+    return;
+  }
+  for (const item of recentVideos) {
+    const card = document.createElement("button");
+    card.className = "recent-video-card";
+    card.type = "button";
+    card.title = [item.code, item.title, item.subscription].filter(Boolean).join(" · ");
+    card.addEventListener("click", () => {
+      const cover = item.cover_image || item.poster_image || "";
+      openCoverViewer(
+        item.code,
+        cover ? appUrl(cover) : "",
+        item.subscription_id,
+        item.cover_image ? "cover_path" : item.poster_image?.includes("/poster-image") ? "poster_path" : "",
+        item.video_path || "",
+      );
+    });
+
+    const poster = document.createElement("span");
+    poster.className = "recent-video-poster";
+    const fallback = document.createElement("span");
+    fallback.className = "recent-video-poster-fallback";
+    fallback.textContent = item.code || "影片";
+    poster.append(fallback);
+    if (item.poster_image) {
+      const image = document.createElement("img");
+      image.src = appUrl(item.poster_image);
+      image.alt = "";
+      image.loading = "lazy";
+      image.decoding = "async";
+      image.addEventListener("load", () => poster.classList.add("has-image"), { once: true });
+      poster.append(image);
+    }
+    const details = document.createElement("span");
+    details.className = "recent-video-details";
+    const code = document.createElement("strong");
+    code.textContent = item.code || "未知番号";
+    const title = document.createElement("span");
+    title.className = "recent-video-title";
+    title.textContent = item.title || item.subscription || "";
+    details.append(code, title);
+    card.append(poster, details);
+    container.append(card);
+  }
+}
+
+async function refreshRecentVideos() {
+  if (activeView !== "all" || recentVideosRefreshInFlight || Date.now() - lastRecentVideosRefresh < 60000) return;
+  recentVideosRefreshInFlight = true;
+  lastRecentVideosRefresh = Date.now();
+  try {
+    recentVideos = await api("/api/recent-videos");
+    if (activeView === "all") renderRecentVideos();
+  } catch {
+    // Leave the previous list visible while the local index is unavailable.
+  } finally {
+    recentVideosRefreshInFlight = false;
   }
 }
 
@@ -3330,8 +3461,25 @@ $("#blacklist-input").addEventListener("keydown", (event) => {
 });
 $("#add-subscription").addEventListener("click", () => openSubscription());
 $("#mobile-add-subscription").addEventListener("click", () => openSubscription());
-$("#mobile-subscription-picker").addEventListener("change", (event) => {
-  if (event.currentTarget.value) showSubscription(event.currentTarget.value);
+$("#mobile-subscription-picker").addEventListener("click", () => {
+  if (!mobileSubscriptionDialog.open) {
+    mobileSubscriptionDialog.showModal();
+    $("#mobile-subscription-picker").setAttribute("aria-expanded", "true");
+  }
+});
+$("#mobile-subscription-dialog-close").addEventListener("click", () => mobileSubscriptionDialog.close());
+mobileSubscriptionDialog.addEventListener("close", () => {
+  $("#mobile-subscription-picker").setAttribute("aria-expanded", "false");
+});
+mobileSubscriptionDialog.addEventListener("click", (event) => {
+  if (event.target === mobileSubscriptionDialog) mobileSubscriptionDialog.close();
+});
+$("#mobile-subscription-options").addEventListener("click", (event) => {
+  const option = event.target.closest(".mobile-subscription-option");
+  if (!option) return;
+  const subscriptionId = option.dataset.subscriptionId || "";
+  mobileSubscriptionDialog.close();
+  if (subscriptionId) showSubscription(subscriptionId);
   else {
     selectedSubscriptionId = "";
     activeView = "all";

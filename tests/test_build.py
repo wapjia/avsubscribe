@@ -25,6 +25,18 @@ class BuildVersionTests(unittest.TestCase):
         self.assertTrue(icon.is_file())
         self.assertTrue(icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_mobile_subscription_picker_uses_theme_aware_dialog(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "app/www/index.html").read_text(encoding="utf-8")
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
+        self.assertIn('id="mobile-subscription-picker" class="mobile-subscription-picker" type="button"', html)
+        self.assertIn('id="mobile-subscription-dialog"', html)
+        self.assertNotIn('<select id="mobile-subscription-picker"', html)
+        self.assertIn('mobileSubscriptionDialog.showModal()', script)
+        self.assertIn(".mobile-subscription-option.selected", css)
+        self.assertIn("background: var(--surface, #fff)", css)
+
     def test_logs_load_older_pages_when_scrolled_to_the_bottom(self):
         root = Path(__file__).resolve().parents[1]
         html = (root / "app/www/index.html").read_text(encoding="utf-8")

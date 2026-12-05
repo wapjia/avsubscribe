@@ -80,6 +80,44 @@ class ReleaseLogicTests(unittest.TestCase):
         self.enterContext(patch.object(app, "DATA_ROOT", root))
         self.enterContext(patch.object(app, "LOCAL_VIDEO_DATABASE", root / "local-videos.sqlite3"))
 
+    def test_recent_videos_uses_indexed_file_time_and_local_poster(self):
+        root = Path(app.DATA_ROOT)
+        video_dir = root / "subscription" / "IPX-123"
+        video_dir.mkdir(parents=True)
+        video = video_dir / "IPX-123.mp4"
+        video.write_bytes(b"video")
+        poster = video_dir / "IPX-123-poster.jpg"
+        poster.write_bytes(b"poster")
+        mtime_ns = video.stat().st_mtime_ns
+        with closing(app.connect_video_database()) as connection, connection:
+            connection.execute(
+                """INSERT INTO local_videos(subscription_id, code, rank_json, rank_source, rank_title, updated_at)
+                   VALUES ('sub-1', 'IPX-123', '[]', 'NFO', 'Local title', 'now')"""
+            )
+            connection.execute(
+                """INSERT INTO local_video_files(subscription_id, code, path, name, size, mtime_ns)
+                   VALUES ('sub-1', 'IPX-123', ?, ?, ?, ?)""",
+                (str(video), video.name, video.stat().st_size, mtime_ns),
+            )
+            connection.execute(
+                """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename, dmm_code, poster_filename)
+                   VALUES (?, 'IPX-123', '', '', '', 'dmm123', ?)""",
+                (str(video_dir), poster.name),
+            )
+            connection.execute(
+                """INSERT INTO dmm_screenshot_catalog(dmm_code, urls_json, checked_at, title, title_zh)
+                   VALUES ('dmm123', '[]', 0, 'Original title', 'Translated title')"""
+            )
+        with patch.object(app, "list_subscriptions", return_value=[
+            {"id": "sub-1", "performer": "Test Actress"},
+        ]):
+            result = app.get_recent_videos()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["code"], "IPX-123")
+        self.assertEqual(result[0]["title"], "Translated title")
+        self.assertEqual(result[0]["video_path"], str(video))
+        self.assertIn("/poster-image?v=", result[0]["poster_image"])
+
     def test_es_module_assets_are_served_with_javascript_mime_types(self):
         self.assertEqual(app.WEB_MEDIA_TYPES[".js"], "application/javascript; charset=utf-8")
         self.assertEqual(app.WEB_MEDIA_TYPES[".mjs"], "application/javascript; charset=utf-8")

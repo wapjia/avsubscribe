@@ -40,7 +40,7 @@
         <button class="nav-item" data-view="actresses"><span class="nav-icon" aria-hidden="true">♀</span><span>女优</span></button>
       </nav>
       <div id="mobile-subscription-bar" class="mobile-subscription-bar" hidden>
-        <select id="mobile-subscription-picker" aria-label="选择女优订阅"><option value="">选择订阅</option></select>
+        <button id="mobile-subscription-picker" class="mobile-subscription-picker" type="button" aria-label="选择女优订阅" aria-haspopup="dialog" aria-controls="mobile-subscription-dialog" aria-expanded="false"><span id="mobile-subscription-label">选择订阅</span><span class="mobile-picker-chevron" aria-hidden="true"></span></button>
         <button id="mobile-add-subscription" class="subscription-action" type="button" title="新建女优订阅" aria-label="新建女优订阅">＋</button>
         <button id="mobile-subscription-edit" class="subscription-action" type="button" title="编辑所选订阅" aria-label="编辑所选订阅">✎</button>
         <button id="mobile-subscription-check" class="subscription-action" type="button" title="立即检查所选订阅" aria-label="立即检查所选订阅">↻</button>
@@ -55,6 +55,7 @@
     </aside>
 
     <div class="workspace">
+      <section id="dashboard-recent" class="dashboard-recent" aria-labelledby="recent-title"><div class="section-head"><div><p class="eyebrow">本地影片</p><h2 id="recent-title">近期下载</h2></div><span id="recent-count" class="count-label"></span></div><div id="recent-videos" class="recent-videos" aria-live="polite"><p class="recent-empty">正在读取影片…</p></div></section>
       <section id="dashboard-activity" class="activity-section dashboard-activity"><div class="section-head"><div><p class="eyebrow">下载器任务</p><h2>下载任务</h2></div><span id="activity-count" class="count-label">0 项</span></div><div class="table-wrap"><table><thead><tr><th>女优</th><th>番号</th><th>资源</th><th>状态</th><th>进度</th><th>说明</th></tr></thead><tbody id="activity-body"><tr><td colspan="6" class="empty">暂无下载任务</td></tr></tbody></table></div></section>
 
       <section id="actresses-view" class="actresses-section" hidden aria-labelledby="actresses-title">
@@ -261,6 +262,14 @@
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
+
+  <dialog id="mobile-subscription-dialog" class="mobile-subscription-dialog" aria-labelledby="mobile-subscription-dialog-title">
+    <div class="mobile-subscription-dialog-head">
+      <h2 id="mobile-subscription-dialog-title">选择订阅</h2>
+      <button id="mobile-subscription-dialog-close" class="icon-button" type="button" aria-label="关闭订阅列表">×</button>
+    </div>
+    <div id="mobile-subscription-options" class="mobile-subscription-options" role="listbox" aria-label="女优订阅列表"></div>
+  </dialog>
 
   <dialog id="task-queue-dialog" aria-labelledby="task-queue-title">
     <form method="dialog" class="task-queue-heading dialog-head">

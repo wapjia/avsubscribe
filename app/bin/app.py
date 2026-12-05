@@ -4346,6 +4346,83 @@ def get_activity():
     return output[:200]
 
 
+def get_recent_videos():
+    """Return the most recently modified indexed video files and their poster URLs."""
+    subscriptions = {item["id"]: item for item in list_subscriptions()}
+    if not subscriptions:
+        return []
+    connection = connect_video_database()
+    try:
+        directories_by_video = {}
+        candidates = connection.execute(
+            """SELECT f.subscription_id, f.code, f.path, f.size, f.mtime_ns, v.rank_title
+               FROM local_video_files AS f
+               JOIN local_videos AS v USING (subscription_id, code)
+               ORDER BY f.mtime_ns DESC
+               LIMIT 200"""
+        ).fetchall()
+        result = []
+        for subscription_id, code, file_path, size, mtime_ns, rank_title in candidates:
+            subscription = subscriptions.get(subscription_id)
+            if not subscription:
+                continue
+            path = Path(file_path)
+            if indexed_video_path(path, size, mtime_ns) is None:
+                continue
+            cache_key = (subscription_id, code)
+            if cache_key not in directories_by_video:
+                directories_by_video[cache_key] = local_media_directories(connection, subscription_id, code).get(code, ())
+            poster_url = ""
+            cover_url = ""
+            media_dirs = directories_by_video[cache_key]
+            for directory, (cover, dmm_code, poster_filename) in local_cover_records(connection, media_dirs, code):
+                poster_path = local_poster_path(directory, code, poster_filename)
+                stamp = cover_file_stat(poster_path)
+                if stamp:
+                    poster_url = (
+                        f"/api/subscriptions/{urllib.parse.quote(subscription_id, safe='')}"
+                        f"/videos/{urllib.parse.quote(code, safe='')}/poster-image?v={stamp.st_mtime_ns}"
+                    )
+                cover_path = local_fanart_path(directory, code, cover)
+                stamp = cover_file_stat(cover_path)
+                if stamp:
+                    cover_url = (
+                        f"/api/subscriptions/{urllib.parse.quote(subscription_id, safe='')}"
+                        f"/videos/{urllib.parse.quote(code, safe='')}/cover-image?v={stamp.st_mtime_ns}"
+                    )
+                if poster_url and cover_url:
+                    break
+            title = str(rank_title or "")
+            for directory, (cover, dmm_code, poster_filename) in local_cover_records(connection, media_dirs, code):
+                if not dmm_code:
+                    continue
+                catalog = connection.execute(
+                    "SELECT title, title_zh FROM dmm_screenshot_catalog WHERE dmm_code=?", (dmm_code,),
+                ).fetchone()
+                if catalog:
+                    title = str(catalog[1] or catalog[0] or title)
+                break
+            if not poster_url:
+                preview = next(iter_local_screenshot_addresses(connection, media_dirs, subscription_id, code), None)
+                if preview:
+                    poster_url = preview["url"]
+            result.append({
+                "subscription_id": subscription_id,
+                "subscription": subscription.get("performer", "其他"),
+                "code": code,
+                "title": title,
+                "poster_image": poster_url,
+                "cover_image": cover_url,
+                "video_path": str(path),
+                "mtime_ns": int(mtime_ns),
+            })
+            if len(result) >= 12:
+                break
+        return result
+    finally:
+        connection.close()
+
+
 @measure_stage("index")
 def index_subscription_videos(subscription_id, videos, records):
     rows = []
@@ -10558,6 +10635,8 @@ def handle_request():
             result = get_status()
         elif path == "/api/activity" and method == "GET":
             result = get_activity()
+        elif path == "/api/recent-videos" and method == "GET":
+            result = get_recent_videos()
         elif path == "/api/logs" and method == "GET":
             query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
             after_id = query.get("after_id", [None])[0]
