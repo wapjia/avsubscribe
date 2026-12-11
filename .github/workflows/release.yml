@@ -34,9 +34,26 @@ jobs:
             exit 1
           fi
 
+      - name: Read release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          awk -v heading="## ${RELEASE_TAG#v}" '
+            { sub(/\r$/, "") }
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found {
+              if (/[^[:space:]]/) has_notes = 1
+              print
+            }
+            END { if (!has_notes) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md" || {
+            echo "No release notes for $RELEASE_TAG in CHANGELOG.md"
+            exit 1
+          }
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$RELEASE_TAG" AVSubscribe.fpk \
-            --verify-tag --generate-notes --title "$RELEASE_TAG"
+            --verify-tag --notes-file "$RUNNER_TEMP/release-notes.md" --title "$RELEASE_TAG"

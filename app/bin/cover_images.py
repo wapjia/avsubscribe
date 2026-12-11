@@ -23,6 +23,8 @@ from pathlib import Path
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PIXELS = 24_000_000
+CARD_THUMBNAIL_SIZE = (480, 720)
+CARD_THUMBNAIL_MAX_BYTES = 512 * 1024
 POSTER_CROP_VERSION = 20
 POSTER_WIDTH_NUMERATOR = 47
 POSTER_WIDTH_DENOMINATOR = 100
@@ -147,6 +149,55 @@ def crop_poster(image, extension, labels=(), position="top_left", *, already_cro
     except Image.DecompressionBombError as error:
         raise ValueError("封面像素数超过裁剪上限。") from error
     return checked_poster(output.getvalue(), extension)
+
+
+def card_thumbnail(image, extension):
+    """Downsize finished artwork without cropping or drawing new labels."""
+    formats = {".jpg": "JPEG", ".png": "PNG", ".webp": "WEBP", ".gif": "GIF"}
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return card_thumbnail_ffmpeg(image, extension)
+    try:
+        with Image.open(io.BytesIO(image), formats=[formats[extension]]) as original:
+            if original.width * original.height > MAX_PIXELS:
+                raise ValueError("封面像素数超过缩略图上限。")
+            poster = ImageOps.exif_transpose(original)
+            poster.thumbnail(CARD_THUMBNAIL_SIZE, Image.Resampling.LANCZOS, reducing_gap=2)
+            if poster.mode not in ("RGB", "L"):
+                rgba = poster.convert("RGBA")
+                poster = Image.new("RGB", rgba.size, "#232323")
+                poster.paste(rgba, mask=rgba.getchannel("A"))
+            output = io.BytesIO()
+            poster.save(output, "JPEG", quality=82, subsampling=0)
+    except Image.DecompressionBombError as error:
+        raise ValueError("封面像素数超过缩略图上限。") from error
+    return checked_card_thumbnail(output.getvalue())
+
+
+def card_thumbnail_ffmpeg(image, extension):
+    executable = shutil.which("ffmpeg") or shutil.which("/usr/trim/bin/ffmpeg")
+    if not executable:
+        raise ValueError("找不到 FFmpeg 或 Pillow，无法生成缩略图。")
+    demuxer = {".jpg": "jpeg_pipe", ".png": "png_pipe", ".webp": "webp_pipe", ".gif": "gif"}[extension]
+    width, height = CARD_THUMBNAIL_SIZE
+    fit = f"scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:flags=bicubic,setsar=1"
+    command = [executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1",
+               "-protocol_whitelist", "pipe", "-threads", "1", "-max_pixels", str(MAX_PIXELS),
+               "-f", demuxer, "-i", "pipe:0", "-vf", fit, "-frames:v", "1", "-threads", "1",
+               "-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "5", "-fs", str(CARD_THUMBNAIL_MAX_BYTES),
+               "-f", "image2pipe", "pipe:1"]
+    try:
+        result = subprocess.run(command, input=image, capture_output=True, timeout=5, check=True)
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("FFmpeg 无法生成缩略图。") from error
+    return checked_card_thumbnail(result.stdout)
+
+
+def checked_card_thumbnail(data):
+    if len(data) > CARD_THUMBNAIL_MAX_BYTES or image_extension(data) != ".jpg":
+        raise ValueError("缩略图格式或大小无效。")
+    return data
 
 
 YEAR_LABEL_COLORS = ((54, 61, 73), (54, 61, 73), (255, 255, 255))

@@ -164,6 +164,41 @@ class BuildVersionTests(unittest.TestCase):
         self.assertIn(".existing-section .version-row { flex-direction: column; align-items: flex-start; gap: 5px; }", css)
         self.assertIn(".subscription-view .existing-number-row .version-row { display: flex; grid-row:", css)
 
+    def test_existing_video_cover_mode_is_global_and_mobile_uses_three_columns(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "app/www/index.html").read_text(encoding="utf-8")
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
+        self.assertIn('id="existing-view-mode"', html)
+        self.assertIn('id="existing-view-mode" class="secondary existing-view-mode" type="button" aria-pressed="false"', html)
+        self.assertIn('const EXISTING_VIDEO_VIEW_MODE_KEY = "avsubscribe-existing-video-view-mode"', script)
+        self.assertIn('localStorage.setItem(EXISTING_VIDEO_VIEW_MODE_KEY, existingVideoViewMode)', script)
+        self.assertIn('classList.toggle("cover-mode", existingVideoViewMode === "covers")', script)
+        self.assertIn('setExistingVideoViewMode(existingVideoViewMode === "list" ? "covers" : "list")', script)
+        self.assertIn("galleryThumbnail(item, selectedSubscriptionId)", script)
+        self.assertIn('repeat(3, minmax(0, 1fr))', css)
+        self.assertIn(".existing-cover-card-title", css)
+
+    def test_mobile_subscription_disclosure_controls_are_icon_only_and_accessible(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "app/www/index.html").read_text(encoding="utf-8")
+        script = (root / "app/www/app.js").read_text(encoding="utf-8")
+        css = (root / "app/www/style.css").read_text(encoding="utf-8")
+        self.assertIn('id="existing-title" class="existing-title">本地影片</h2>', html)
+        self.assertIn('class="existing-header-controls"', html)
+        self.assertIn('id="existing-toggle" class="secondary section-disclosure" type="button" aria-expanded="true" aria-label="收起列表"', html)
+        self.assertIn('id="existing-fullscreen"', html)
+        self.assertIn('id="existing-view-mode"', html)
+        self.assertIn("function setExistingFullscreen(enabled)", script)
+        self.assertIn('classList.toggle("existing-fullscreen-open", enabled)', script)
+        self.assertIn(".existing-section.is-fullscreen #existing-toggle { display: none; }", css)
+        self.assertIn(".existing-section > .section-head { align-items: center; }", css)
+        self.assertIn(".existing-section.is-fullscreen .table-wrap", css)
+        self.assertIn("body.log-fullscreen-open, body.existing-fullscreen-open", css)
+        self.assertIn(".existing-view-mode { color: var(--text-secondary, #405654); background: var(--surface-subtle, #e6efec); }", css)
+        self.assertIn('aria-label="展开详情" title="展开详情"', html)
+        self.assertIn('button.setAttribute("aria-label", label)', script)
+
     def test_poster_watermark_settings_have_independent_default_on_toggles(self):
         root = Path(__file__).resolve().parents[1]
         html = (root / "app/www/index.html").read_text(encoding="utf-8")
@@ -222,10 +257,9 @@ class BuildVersionTests(unittest.TestCase):
         self.assertIn('value.className = "search-keyword-links"', script)
         self.assertNotIn('description.append(searchLink)', script)
 
-    def test_pc_cover_hover_preloads_uncropped_cover(self):
+    def test_pc_cover_hover_reuses_the_displayed_image(self):
         script = (Path(__file__).resolve().parents[1] / "app/www/app.js").read_text(encoding="utf-8")
         self.assertIn("const coverPreloads = new Map();", script)
-        self.assertIn("preloadCover(covers[0])", script)
         self.assertIn('window.matchMedia("(max-width: 600px)")', script)
         self.assertIn('thumbnail.querySelector("img")', script)
         self.assertIn('currentImage.cloneNode(true)', script)

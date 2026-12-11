@@ -34,12 +34,13 @@ from functools import wraps
 from pathlib import Path
 
 if __package__:
-    from . import azure_translator, cover_images, http_debug, mteam_promotions
+    from . import azure_translator, cover_images, http_debug, mteam_promotions, video_library
 else:
     import azure_translator
     import cover_images
     import http_debug
     import mteam_promotions
+    import video_library
 
 try:
     import fcntl
@@ -91,6 +92,8 @@ MTEAM_OPTION_REFRESH_INTERVAL = 24 * 60 * 60
 MTEAM_ACTRESS_PROFILE_TTL = 30 * 24 * 60 * 60
 MTEAM_ACTRESS_PROFILE_MISS_TTL = 7 * 24 * 60 * 60
 COVER_INDEX_CLEANUP_INTERVAL = 24 * 60 * 60
+LIBRARY_THUMBNAIL_RECIPE = 1
+LIBRARY_THUMBNAIL_IDLE_RESWEEP = 15 * 60
 MAX_SUBTITLE_BYTES = 32 * 1024 * 1024
 MAX_NFO_BYTES = 1024 * 1024
 DMM_EMPTY_GALLERY_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -102,7 +105,8 @@ LOCAL_MTEAM_RANK_VERSION = 3
 MTEAM_RANK_VERSION = 2
 VIDEO_EXTENSIONS = {".3gp", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".rmvb", ".strm", ".ts", ".vob", ".webm", ".wmv"}
 SUBTITLE_EXTENSIONS = {".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"}
-DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "log_retention_days": 15, "debug_mode": False}
+DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "log_retention_days": 15, "debug_mode": False, "startup_page": "dashboard"}
+STARTUP_PAGES = ("dashboard", "actresses", "local_videos")
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,10})[- _.\u2010-\u2015]+(\d{2,8})(?!\d)", re.IGNORECASE)
 FC2_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2)[- _.\u2010-\u2015]?(PPV)[- _.\u2010-\u2015]+(\d{3,8})(?!\d)", re.IGNORECASE)
 EPISODE_CODE_RE = re.compile(r"S\d{1,2}E\d{1,3}-\d{3,4}", re.IGNORECASE)
@@ -668,6 +672,7 @@ def connect_video_database():
             profile_checked_at REAL NOT NULL DEFAULT 0
         );
     """)
+    ensure_video_columns(connection, "local_videos", (("added_at", "TEXT NOT NULL DEFAULT ''"),))
     ensure_video_columns(connection, "local_video_files", (
         ("mteam_id", "TEXT NOT NULL DEFAULT ''"),
         ("torrent_hash", "TEXT NOT NULL DEFAULT ''"),
@@ -676,6 +681,10 @@ def connect_video_database():
         ("rank_title", "TEXT NOT NULL DEFAULT ''"),
         ("subtitle", "TEXT NOT NULL DEFAULT ''"),
         ("cover_url", "TEXT NOT NULL DEFAULT ''"),
+        ("library_dmm_code", "TEXT NOT NULL DEFAULT ''"),
+        ("nfo_title", "TEXT NOT NULL DEFAULT ''"),
+        ("nfo_original_title", "TEXT NOT NULL DEFAULT ''"),
+        ("nfo_date", "TEXT"),
     ))
     ensure_video_columns(connection, "local_video_screenshots", (
         ("large_checked", "INTEGER NOT NULL DEFAULT 0"),
@@ -694,6 +703,7 @@ def connect_video_database():
         ("base_info_zh_json", "TEXT"), ("series_zh", "TEXT"), ("text_data_zh", "TEXT"),
         ("title", "TEXT"), ("title_zh", "TEXT"),
         ("response_json", "TEXT"),
+        ("release_date", "TEXT NOT NULL DEFAULT ''"),
         ("hashtag_translation_version", "INTEGER NOT NULL DEFAULT 0"),
     ))
     ensure_video_columns(connection, "actresses", (
@@ -747,6 +757,18 @@ def connect_video_database():
                                     (info_hash, subscription_id, code, indexed_path),
                                 )
                 connection.execute("PRAGMA user_version = 3")
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 4:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 4:
+                connection.execute("UPDATE local_videos SET added_at=updated_at WHERE added_at=''")
+                catalog = connection.execute(
+                    "SELECT dmm_code, response_json, base_info_json FROM dmm_screenshot_catalog WHERE release_date=''"
+                )
+                connection.executemany("UPDATE dmm_screenshot_catalog SET release_date=? WHERE dmm_code=?",
+                                       ((video_library.cached_release_date(raw, base), code) for code, raw, base in catalog))
+                connection.execute("CREATE INDEX IF NOT EXISTS library_nfo_backfill ON local_video_files(subscription_id, code, path) WHERE nfo_date IS NULL")
+                connection.execute("PRAGMA user_version = 4")
     os.chmod(LOCAL_VIDEO_DATABASE, 0o600)
     return connection
 
@@ -1156,7 +1178,8 @@ def sync_video_database(subscription_id, indexed_rows, known_subscriptions):
                 "SELECT code, rank_json, rank_source, rank_title FROM local_videos WHERE subscription_id=?", (subscription_id,),
             )}
             saved_files = {(code, path): data for code, path, *data in connection.execute(
-                """SELECT code, path, name, size, mtime_ns, mteam_id, torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url
+                """SELECT code, path, name, size, mtime_ns, mteam_id, torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url,
+                          library_dmm_code, nfo_title, nfo_original_title, nfo_date
                    FROM local_video_files WHERE subscription_id=?""", (subscription_id,),
             )}
             for row in indexed_rows:
@@ -1164,11 +1187,11 @@ def sync_video_database(subscription_id, indexed_rows, known_subscriptions):
                 group = (json.dumps(row["rank"]), row["rank_source"], row["rank_title"])
                 if saved_rows.pop(code, None) != group:
                     connection.execute(
-                        """INSERT INTO local_videos(subscription_id, code, rank_json, rank_source, rank_title, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(subscription_id, code) DO UPDATE SET
+                        """INSERT INTO local_videos(subscription_id, code, rank_json, rank_source, rank_title, updated_at, added_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(subscription_id, code) DO UPDATE SET
                            rank_json=excluded.rank_json, rank_source=excluded.rank_source,
                            rank_title=excluded.rank_title, updated_at=excluded.updated_at""",
-                        (subscription_id, code, *group, row["updated_at"]),
+                        (subscription_id, code, *group, row["updated_at"], row["updated_at"]),
                     )
                 for item in row["files"]:
                     path = item["path"]
@@ -1177,16 +1200,22 @@ def sync_video_database(subscription_id, indexed_rows, known_subscriptions):
                     data = [item["name"], item["size"], item["mtime_ns"], item.get("mteam_id", ""),
                             torrent_hash,
                             json.dumps(item.get("rank", [0, 0, 0])), item.get("rank_source", ""),
-                            item.get("rank_title", ""), item.get("subtitle", ""), item.get("cover_url", "")]
+                            item.get("rank_title", ""), item.get("subtitle", ""), item.get("cover_url", ""),
+                            item.get("library_dmm_code", ""), item.get("nfo_title", ""),
+                            item.get("nfo_original_title", ""), item.get("nfo_date", "")]
                     if saved_files.pop((code, path), None) != data:
                         connection.execute(
                             """INSERT INTO local_video_files(subscription_id, code, path, name, size, mtime_ns, mteam_id,
-                               torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               torrent_hash, rank_json, rank_source, rank_title, subtitle, cover_url,
+                               library_dmm_code, nfo_title, nfo_original_title, nfo_date)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                ON CONFLICT(subscription_id, code, path) DO UPDATE SET name=excluded.name, size=excluded.size,
                                mtime_ns=excluded.mtime_ns, mteam_id=excluded.mteam_id, torrent_hash=excluded.torrent_hash,
                                rank_json=excluded.rank_json,
                                rank_source=excluded.rank_source, rank_title=excluded.rank_title,
-                               subtitle=excluded.subtitle, cover_url=excluded.cover_url""",
+                               subtitle=excluded.subtitle, cover_url=excluded.cover_url,
+                               library_dmm_code=excluded.library_dmm_code, nfo_title=excluded.nfo_title,
+                               nfo_original_title=excluded.nfo_original_title, nfo_date=excluded.nfo_date""",
                             (subscription_id, code, path, *data),
                         )
             connection.executemany("DELETE FROM local_video_files WHERE subscription_id=? AND code=? AND path=?",
@@ -1770,6 +1799,8 @@ def get_settings():
         if settings.get(key) not in positions:
             settings[key] = legacy_position
     settings.pop("cover_dir", None)
+    if settings.get("startup_page") not in STARTUP_PAGES:
+        settings["startup_page"] = DEFAULT_SETTINGS["startup_page"]
     return {**DEFAULT_SETTINGS, "azure_key": "", "azure_region": "",
             **settings, "downloader": downloader}
 
@@ -1834,6 +1865,9 @@ def normalize_uncensored_keywords(value):
 
 def save_settings(payload):
     settings = get_settings()
+    startup_page = payload.get("startup_page", settings["startup_page"])
+    if startup_page not in STARTUP_PAGES:
+        raise AppError("默认启动页无效。")
     token = payload.get("mteam_token", settings.get("mteam_token", ""))
     if payload.get("clear_mteam_token"):
         token = ""
@@ -1911,6 +1945,7 @@ def save_settings(payload):
             "poster_watermark_position", settings.get("poster_watermark_position", "top_left"),
         )),
         "log_retention_days": log_retention_days,
+        "startup_page": startup_page,
         "debug_mode": bool(payload.get("debug_mode", settings.get("debug_mode", False))),
     }
     if any(result[key] not in {"top_left", "top_right", "bottom_left", "bottom_right"} for key in (
@@ -1942,6 +1977,7 @@ def public_settings(settings=None):
         "mteam_token_configured": bool(settings.get("mteam_token")),
         "azure_key_configured": bool(settings.get("azure_key")),
         "azure_region": settings.get("azure_region", ""),
+        "startup_page": settings.get("startup_page", DEFAULT_SETTINGS["startup_page"]),
         "downloader": {"type": client.get("type", "qbittorrent"), "url": client.get("url", ""), "username": client.get("username", ""), "password_configured": bool(client.get("password")), "path_mappings": client.get("path_mappings", [])},
         "poll_interval_minutes": settings.get("poll_interval_minutes", 60),
         "mteam_request_interval_seconds": settings.get("mteam_request_interval_seconds", MTEAM_MIN_REQUEST_INTERVAL),
@@ -2031,6 +2067,12 @@ def read_video_metadata(video_path, nfo_directory_cache=None, nfo_metadata_cache
             "resolution": match(r"^\s*resolution\s*[:=]\s*([^\r\n]+)"),
             "codec": match(r"^\s*(?:video\s+)?codec\s*[:=]\s*([^\r\n]+)"),
             "language": match(r"^\s*(?:audio\s+|subtitle\s+)?language\s*[:=]\s*([^\r\n]+)"),
+            "title": match(r"^\s*title\s*[:=]\s*([^\r\n]+)"),
+            "original_title": match(r"^\s*originaltitle\s*[:=]\s*([^\r\n]+)"),
+            "release_date": video_library.release_date(
+                match(r"^\s*(?:premiered|releasedate)\s*[:=]\s*([^\r\n]+)"),
+                match(r"^\s*year\s*[:=]\s*([^\r\n]+)"),
+            ),
             "identifier_text": " ".join(filter(None, (
                 match(r"^\s*title\s*[:=]\s*([^\r\n]+)"),
                 match(r"^\s*originaltitle\s*[:=]\s*([^\r\n]+)"),
@@ -2053,6 +2095,9 @@ def read_video_metadata(video_path, nfo_directory_cache=None, nfo_metadata_cache
         "resolution": first("resolution", "videoresolution"),
         "codec": " ".join(values.get("codec", []) + values.get("videocodec", [])),
         "language": " ".join(values.get("language", []) + values.get("audiolanguage", []) + values.get("subtitlelanguage", [])),
+        "title": first("title"),
+        "original_title": first("originaltitle"),
+        "release_date": video_library.release_date(first("premiered"), first("releasedate"), first("year")),
         "identifier_text": " ".join(values.get("title", []) + values.get("originaltitle", []) + values.get("id", []) + values.get("uniqueid", [])),
     }
     nfo_metadata_cache[cache_key] = (signature, metadata)
@@ -2334,26 +2379,48 @@ def cleanup_orphan_sidecars(download_dir, excluded_dirs=()):
 
 
 @measure_stage("scan")
-def scan_local_releases(download_dir):
+def scan_local_releases(download_dir, *, sidecar_entries=None):
     context = check_context()
     key = os.path.realpath(download_dir)
-    if context is not None and key in context.scans:
+    if sidecar_entries is None and context is not None and key in context.scans:
         context.count("scan_hits")
         return copy.deepcopy(context.scans[key])
     performance_count("scan_count")
-    matches = _scan_local_releases_uncached(download_dir)
+    matches = _scan_local_releases_uncached(download_dir, sidecar_entries=sidecar_entries)
     if context is not None:
         context.scans[key] = copy.deepcopy(matches)
     return matches
 
 
-def _scan_local_releases_uncached(download_dir):
+def _scan_local_releases_uncached(download_dir, *, sidecar_entries=None):
     root = Path(download_dir)
-    files = list_local_video_files(download_dir)
     matches = {}
     nfo_directory_cache = {}
     nfo_metadata_cache = {}
     subtitle_directory_cache = {}
+    if sidecar_entries is None:
+        files = list_local_video_files(download_dir)
+    else:
+        files = []
+        for directory, names, _linked in local_directory_inventory(download_dir):
+            paths = [directory / name for name in names]
+            video_paths = [path for path in paths if path.suffix.casefold() in VIDEO_EXTENSIONS]
+            if not video_paths:
+                continue
+            files.extend(video_paths)
+            nfo_directory_cache[str(directory)] = sorted(path for path in paths if path.match("*.nfo"))
+            entries = []
+            for path in paths:
+                suffix = path.suffix.casefold()
+                if suffix != ".nfo" and suffix not in SUBTITLE_EXTENSIONS:
+                    continue
+                try:
+                    if stat.S_ISREG(path.lstat().st_mode):
+                        entries.append(path)
+                except OSError:
+                    continue
+            sidecar_entries[directory] = entries
+            subtitle_directory_cache[directory] = [path for path in entries if path.suffix.casefold() in SUBTITLE_EXTENSIONS]
     for path in files:
         check_requested_stop()
         code = normalize_code(path.stem)
@@ -3701,6 +3768,75 @@ class Downloader:
             {"hashes": "|".join(hashes), "category": category},
         )
 
+    def configure_video_only_download(self, info_hash):
+        """Keep a newly added torrent paused until only its video files are selected."""
+        files = []
+        for attempt in range(40):
+            check_requested_stop()
+            try:
+                files = self.list_task_files(info_hash)
+            except AppError as error:
+                if not any(status in str(error) for status in ("HTTP 404", "HTTP 409")) or attempt == 39:
+                    raise
+            if files:
+                break
+            if attempt < 39:
+                time.sleep(0.25)
+        if not files:
+            raise AppError("qBittorrent 尚未返回种子文件清单，无法安全设置为仅下载视频。")
+
+        video_ids = []
+        other_ids = []
+        for position, item in enumerate(files):
+            if not isinstance(item, dict):
+                raise AppError("qBittorrent 返回的种子文件清单格式无效。")
+            try:
+                file_id = int(item.get("index", position))
+            except (TypeError, ValueError) as error:
+                raise AppError("qBittorrent 返回了无效的种子文件编号。") from error
+            if file_id < 0:
+                raise AppError("qBittorrent 返回了无效的种子文件编号。")
+            name = str(item.get("name") or item.get("path") or "")
+            extension = Path(name).suffix.casefold()
+            if extension in VIDEO_EXTENSIONS and extension != ".strm":
+                video_ids.append(file_id)
+            else:
+                other_ids.append(file_id)
+        if not video_ids:
+            raise AppError("该种子没有可识别的视频文件，已阻止下载。")
+
+        if other_ids:
+            self._qb_form_post(
+                "/api/v2/torrents/filePrio",
+                {"hash": info_hash, "id": "|".join(map(str, other_ids)), "priority": 0},
+            )
+        check_requested_stop()
+        try:
+            self._qb_form_post("/api/v2/torrents/start", {"hashes": info_hash})
+        except AppError as error:
+            if "HTTP 404" not in str(error):
+                raise
+            self._qb_form_post("/api/v2/torrents/resume", {"hashes": info_hash})
+        self._progress(
+            f"qBittorrent 已设置仅下载视频文件：保留 {len(video_ids)} 个视频文件，跳过 {len(other_ids)} 个其他文件。",
+            "downloader_video_only_configured",
+        )
+
+    def _finish_new_qb_add(self, info_hash):
+        try:
+            self.configure_video_only_download(info_hash)
+        except Exception as error:
+            # A new task is still paused here. Remove only the task entry, never its data.
+            cleanup_error = ""
+            try:
+                self.remove(info_hash, delete_data=False)
+            except Exception as cleanup:
+                cleanup_error = f"；清理失败，任务仍留在 qBittorrent 中，请保持暂停（{cleanup}）"
+            raise AppError(
+                f"无法将新种子设置为仅下载视频，已阻止其继续下载：{error}{cleanup_error}"
+            ) from error
+        return info_hash
+
     def add(self, torrent_data, title, download_dir):
         info_hash = torrent_info_hash(torrent_data)
         local_download_dir = download_dir
@@ -3709,7 +3845,8 @@ class Downloader:
         self.ensure_subscription_category()
         boundary = "----AVSubscribe" + uuid.uuid4().hex
         fields = [
-            ("savepath", download_dir.encode()), ("paused", b"false"), ("autoTMM", b"false"),
+            ("savepath", download_dir.encode()), ("paused", b"true"), ("stopped", b"true"),
+            ("autoTMM", b"false"),
             ("contentLayout", b"Original"), ("rename", title.encode("utf-8")),
             ("tags", QB_SUBSCRIPTION_TAG.encode("utf-8")),
             ("category", QB_SUBSCRIPTION_CATEGORY.encode("utf-8")),
@@ -3747,14 +3884,14 @@ class Downloader:
                     success_count = failure_count = pending_count = -1
                 added_ids = result.get("added_torrent_ids", [])
                 if success_count > 0 and failure_count == 0 and pending_count >= 0 and isinstance(added_ids, list) and info_hash in {str(item).lower() for item in added_ids}:
-                    return info_hash
+                    return self._finish_new_qb_add(info_hash)
                 if failure_count > 0 or success_count < 0 or pending_count < 0:
                     raise AppError("qBittorrent 添加任务失败：" + message)
             existing = self.list_tasks([info_hash]).get(info_hash)
             if existing:
                 return self._track_existing_qb_task(info_hash, existing, local_download_dir)
             raise AppError("qBittorrent 添加任务失败：" + message)
-        return info_hash
+        return self._finish_new_qb_add(info_hash)
 
     @staticmethod
     def _duplicate_task_message(title, task):
@@ -4423,11 +4560,69 @@ def get_recent_videos():
         connection.close()
 
 
+def get_local_video_page(**filters):
+    subscriptions = {item["id"]: item.get("performer", "") for item in list_subscriptions()}
+    with closing(connect_video_database()) as connection:
+        try:
+            rows, total, years, next_cursor = video_library.query_page(connection, subscriptions, **filters)
+        except ValueError as error:
+            raise AppError(str(error)) from error
+        videos = []
+        for code, title, release_date, added_at, owner, path, size, mtime_ns, resolution, _, _ in rows:
+            item = {"code": code, "title": numbered_title(code, video_library.clean_title(code, title) or code),
+                    "subscription_id": owner, "subscription": subscriptions[owner], "video_path": path,
+                    "release_date": release_date, "added_at": added_at,
+                    "resolution": {2: "4k", 1: "1080p"}.get(resolution, "other")}
+            video = indexed_video_path(path, size, mtime_ns)
+            if video is not None:
+                prefix = f"/api/subscriptions/{urllib.parse.quote(owner, safe='')}/videos/{urllib.parse.quote(code, safe='')}"
+                file_query = urllib.parse.urlencode({"file": path})
+                for number, (kind, source, stamp, position) in enumerate(library_card_artwork(connection, video.parent, code)):
+                    if number == 0:
+                        attach_library_thumbnail(item, kind, source, stamp)
+                    if kind == "screenshot":
+                        item["screenshot_thumbnail"] = f"{prefix}/screenshots/{position}?v={stamp.st_mtime_ns}&{file_query}"
+                    else:
+                        item[f"{kind}_image"] = f"{prefix}/{kind}-image?v={stamp.st_mtime_ns}&{file_query}"
+            else:
+                item["video_path"] = ""
+            videos.append(item)
+    result = {"videos": videos, "total": total, "next_cursor": next_cursor}
+    if years is not None:
+        result["filters"] = {"years": [year or "unknown" for year in years],
+                             "subscriptions": [{"id": owner, "name": name} for owner, name in subscriptions.items()]}
+    return result
+
+
+def backfill_library_nfo_batch(limit=128):
+    if not LOCAL_VIDEO_DATABASE.is_file():
+        return 0
+    with closing(connect_video_database()) as connection:
+        rows = connection.execute(
+            """SELECT subscription_id, code, path, size, mtime_ns FROM local_video_files
+               WHERE nfo_date IS NULL ORDER BY subscription_id, code, path LIMIT ?""", (limit,),
+        ).fetchall()
+        directories, metadata_cache = {}, {}
+        changes = []
+        for owner, code, path, size, mtime_ns in rows:
+            video = indexed_video_path(path, size, mtime_ns)
+            metadata = read_video_metadata(video, directories, metadata_cache) if video else {}
+            changes.append((metadata.get("title", ""), metadata.get("original_title", ""), metadata.get("release_date", ""),
+                            owner, code, path, size, mtime_ns))
+        if changes:
+            with connection:
+                connection.executemany(
+                    """UPDATE local_video_files SET nfo_title=?, nfo_original_title=?, nfo_date=?
+                       WHERE subscription_id=? AND code=? AND path=? AND size=? AND mtime_ns=? AND nfo_date IS NULL""", changes,
+                )
+        return len(rows)
+
+
 @measure_stage("index")
-def index_subscription_videos(subscription_id, videos, records):
+def index_subscription_videos(subscription_id, videos, records, *, directory_entries=None):
     rows = []
     indexed_subscription = {}
-    directory_entries = {}
+    directory_entries = {} if directory_entries is None else directory_entries
     for code, items in sorted(videos.items()):
         record = records.get(code, {})
         mteam = record.get("mteam_metadata") or {}
@@ -4441,9 +4636,10 @@ def index_subscription_videos(subscription_id, videos, records):
             if not per_file and len(items) == 1:
                 per_file = mteam
             file_rank = apply_mediainfo_rank(per_file.get("rank") or item["rank"], per_file.get("mediainfo", ""))
-            rank_source = "M-Team" if per_file.get("id") else ("NFO" if item.get("metadata") else "文件名")
+            local_metadata = item.get("metadata") or {}
+            rank_source = "M-Team" if per_file.get("id") else ("NFO" if local_metadata else "文件名")
             rank_title = (per_file.get("title") or item["title"]) if per_file.get("id") else item["title"]
-            has_local_subtitle = (item.get("metadata") or {}).get("subtitle_available")
+            has_local_subtitle = local_metadata.get("subtitle_available")
             if per_file.get("id") and has_local_subtitle and len(file_rank) > 1 and file_rank[1] == 0:
                 file_rank[1] = 1
             subtitle_value = per_file.get("subtitle") or per_file.get("smallDescr") or per_file.get("small_descr") or ""
@@ -4471,6 +4667,10 @@ def index_subscription_videos(subscription_id, videos, records):
                     "mediainfo_checked": bool(per_file.get("mediainfo_checked", False)),
                     "cover_url": str(per_file.get("cover_url", "") or ""),
                     "cover_checked": bool(per_file.get("cover_checked", False)),
+                    "library_dmm_code": str(per_file.get("dmm_code") or ""),
+                    "nfo_title": local_metadata.get("title", ""),
+                    "nfo_original_title": local_metadata.get("original_title", ""),
+                    "nfo_date": local_metadata.get("release_date", ""),
                     "subtitle_paths": [str(sidecar) for sidecar in sidecars if sidecar.suffix.casefold() in SUBTITLE_EXTENSIONS],
                     "has_nfo": any(sidecar in (path.with_suffix(".nfo"), path.with_suffix(".NFO")) for sidecar in sidecars),
                 }
@@ -4482,6 +4682,9 @@ def index_subscription_videos(subscription_id, videos, records):
         local_best = max(file_rows, key=lambda item: local_wash_rank(item["rank"]))
         index_row = {
             "code": code, "count": len(file_rows), "files": file_rows,
+            "title": next((str((item.get("metadata") or {}).get("title") or (item.get("metadata") or {}).get("original_title") or "").strip()
+                           for item in items if (item.get("metadata") or {}).get("title") or (item.get("metadata") or {}).get("original_title")),
+                          str(items[0].get("title") or "") if items else ""),
             "rank": list(local_best["rank"]), "rank_source": local_best["rank_source"], "rank_title": local_best["rank_title"],
             "updated_at": now_iso(),
         }
@@ -4526,13 +4729,16 @@ def indexed_video_path(path, size, mtime_ns):
     return path
 
 
-def local_media_directories(connection, subscription_id, code=None):
+def local_media_directories(connection, subscription_id, code=None, *, video_path=""):
     sql = """SELECT code, path, size, mtime_ns FROM local_video_files
              WHERE subscription_id = ?"""
     params = (subscription_id,)
     if code is not None:
         sql += " AND code = ?"
         params += (code,)
+    if video_path:
+        sql += " AND path = ?"
+        params += (video_path,)
     directories = {}
     for number, path, size, mtime_ns in connection.execute(sql + " ORDER BY path", params):
         parent = Path(path).parent
@@ -4542,7 +4748,10 @@ def local_media_directories(connection, subscription_id, code=None):
 
 
 def local_fanart_path(directory, code, filename):
-    return registered_image_path(directory, filename, "fansrt", f"{code}-fansrt")
+    # Read legacy files during migration, but write all new artwork with the Kodi name.
+    return registered_image_path(
+        directory, filename, "fanart", f"{code}-fanart", "fansrt", f"{code}-fansrt",
+    )
 
 
 def local_poster_path(directory, code, filename):
@@ -4648,14 +4857,104 @@ def local_screenshot_files(connection, directory, code):
             yield position, path, stamp
 
 
-def iter_local_screenshot_addresses(connection, directories, subscription_id, code):
+def library_card_artwork(connection, directory, code):
+    for _directory, (cover, _dmm_code, poster) in local_cover_records(connection, (directory,), code):
+        for kind, source in (("poster", local_poster_path(directory, code, poster)),
+                             ("cover", local_fanart_path(directory, code, cover))):
+            stamp = cover_file_stat(source)
+            if stamp:
+                yield kind, source, stamp, None
+    screenshot = next(local_screenshot_files(connection, directory, code), None)
+    if screenshot:
+        position, source, stamp = screenshot
+        yield "screenshot", source, stamp, position
+
+
+def library_thumbnail_path(source, stamp):
+    logical_key = hashlib.sha256(os.fsencode(source)).hexdigest()[:32]
+    signature = (LIBRARY_THUMBNAIL_RECIPE, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_ino)
+    version_key = hashlib.sha256(str(signature).encode("ascii")).hexdigest()[:32]
+    return DATA_ROOT / "local-video-thumbnails" / logical_key[:2] / f"{logical_key}{version_key}.jpg"
+
+
+def attach_library_thumbnail(row, kind, source, stamp):
+    if stamp is not None:
+        thumbnail = library_thumbnail_path(source, stamp)
+        if cover_file_stat(thumbnail):
+            row["thumbnail_image"] = f"/api/local-video-thumbnails/{thumbnail.name}"
+            row["thumbnail_source"] = kind
+
+
+def write_library_thumbnail(source, stamp, target):
+    image = cover_images.card_thumbnail(cover_images.read_file(source), source.suffix)
+    current = cover_file_stat(source)
+    if not current or library_thumbnail_path(source, current) != target:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(image)
+            output.close()
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    # Retain only the current cache version of this source.
+    for obsolete in target.parent.glob(f"{target.stem[:32]}*.jpg"):
+        if obsolete != target and re.fullmatch(r"[0-9a-f]{64}\.jpg", obsolete.name):
+            obsolete.unlink(missing_ok=True)
+
+
+def backfill_library_thumbnails_batch(after=0, *, limit=32, max_new=6, time_budget=0.75):
+    """Advance through indexed files in bounded, idle-only thumbnail batches."""
+    if not LOCAL_VIDEO_DATABASE.is_file():
+        return None
+    deadline = time.monotonic() + time_budget
+    with closing(connect_video_database()) as connection:
+        rows = connection.execute(
+            """SELECT rowid, code, path, size, mtime_ns FROM local_video_files
+               WHERE rowid>? ORDER BY rowid LIMIT ?""", (after, limit + 1),
+        ).fetchall()
+        attempted = 0
+        seen = set()
+        for index, (rowid, code, name, size, mtime_ns) in enumerate(rows):
+            if (index == limit or attempted >= max_new or (index and time.monotonic() >= deadline)
+                    or STOP_SCHEDULER or DISABLED_FILE.exists()):
+                return after
+            after = rowid
+            try:
+                video = indexed_video_path(name, size, mtime_ns)
+                if video is None or (video.parent, code) in seen:
+                    continue
+                seen.add((video.parent, code))
+                artwork = next(library_card_artwork(connection, video.parent, code), None)
+                if artwork:
+                    _, source, stamp, _ = artwork
+                    target = library_thumbnail_path(source, stamp)
+                    if not cover_file_stat(target):
+                        attempted += 1
+                        write_library_thumbnail(source, stamp, target)
+            except (OSError, SyntaxError, ValueError):
+                # Bad or temporarily unavailable artwork can still use the usual fallbacks.
+                continue
+    return None
+
+
+def iter_local_screenshot_addresses(connection, directories, subscription_id, code, *, video_path=""):
     prefix = f"/api/subscriptions/{urllib.parse.quote(subscription_id, safe='')}/videos/{urllib.parse.quote(code, safe='')}"
+    file_query = "&" + urllib.parse.urlencode({"file": video_path}) if video_path else ""
+    def address(position, path, stamp):
+        return {"position": position, "url": f"{prefix}/screenshots/{position}?v={stamp.st_mtime_ns}{file_query}",
+                "path": str(path)}
+    if len(directories) == 1:
+        for position, path, stamp in local_screenshot_files(connection, directories[0], code):
+            yield address(position, path, stamp)
+        return
     screenshots = {}
     for directory in directories:
         for position, path, stamp in local_screenshot_files(connection, directory, code):
-            screenshots.setdefault(position, {
-                "position": position, "url": f"{prefix}/screenshots/{position}?v={stamp.st_mtime_ns}", "path": str(path),
-            })
+            if position not in screenshots:
+                screenshots[position] = address(position, path, stamp)
     for position in sorted(screenshots):
         yield screenshots[position]
 
@@ -4671,29 +4970,41 @@ def attach_local_cover_addresses(subscription_id, rows):
             code = row["code"]
             media_dirs = directories.get(code, ())
             prefix = f"/api/subscriptions/{subscription_segment}/videos/{urllib.parse.quote(code, safe='')}"
+            sources = {}
             for directory, (cover, _dmm_code, poster) in local_cover_records(connection, media_dirs, code):
                 if "cover_image" not in row:
-                    stamp = cover_file_stat(local_fanart_path(directory, code, cover))
+                    path = local_fanart_path(directory, code, cover)
+                    stamp = cover_file_stat(path)
                     if stamp:
                         row["cover_image"] = f"{prefix}/cover-image?v={stamp.st_mtime_ns}"
+                        sources["cover"] = (path, stamp)
                 if "poster_image" not in row:
-                    stamp = cover_file_stat(local_poster_path(directory, code, poster))
+                    path = local_poster_path(directory, code, poster)
+                    stamp = cover_file_stat(path)
                     if stamp:
                         row["poster_image"] = f"{prefix}/poster-image?v={stamp.st_mtime_ns}"
+                        sources["poster"] = (path, stamp)
                 if "cover_image" in row and "poster_image" in row:
                     break
             preview = next(iter_local_screenshot_addresses(connection, media_dirs, subscription_id, code), None)
             row["has_screenshots"] = preview is not None
             if preview and not row.get("cover_image"):
                 row["screenshot_thumbnail"] = preview["url"]
+            if "poster" in sources:
+                attach_library_thumbnail(row, "poster", *sources["poster"])
+            elif "cover" in sources:
+                attach_library_thumbnail(row, "cover", *sources["cover"])
+            elif preview:
+                path = Path(preview["path"])
+                attach_library_thumbnail(row, "screenshot", path, cover_file_stat(path))
     finally:
         connection.close()
 
 
-def get_local_cover_image(subscription_id, code, *, poster=False):
+def get_local_cover_image(subscription_id, code, *, poster=False, video_path=""):
     connection = connect_video_database()
     try:
-        directories = local_media_directories(connection, subscription_id, code).get(code, ())
+        directories = local_media_directories(connection, subscription_id, code, video_path=video_path).get(code, ())
         for directory, (cover, _dmm_code, poster_filename) in local_cover_records(connection, directories, code):
             path = local_poster_path(directory, code, poster_filename) if poster else local_fanart_path(directory, code, cover)
             if path is not None:
@@ -4746,19 +5057,19 @@ def get_subscription_cover_download(subscription_id, code, file_path):
     return cover_images.IMAGE_TYPES[extension], data, f"{code}-cover{extension}"
 
 
-def get_local_screenshots(subscription_id, code):
+def get_local_screenshots(subscription_id, code, *, video_path=""):
     connection = connect_video_database()
     try:
-        directories = local_media_directories(connection, subscription_id, code).get(code, ())
-        return list(iter_local_screenshot_addresses(connection, directories, subscription_id, code))
+        directories = local_media_directories(connection, subscription_id, code, video_path=video_path).get(code, ())
+        return list(iter_local_screenshot_addresses(connection, directories, subscription_id, code, video_path=video_path))
     finally:
         connection.close()
 
 
-def get_local_gallery(subscription_id, code):
+def get_local_gallery(subscription_id, code, *, video_path=""):
     connection = connect_video_database()
     try:
-        directories = local_media_directories(connection, subscription_id, code).get(code, ())
+        directories = local_media_directories(connection, subscription_id, code, video_path=video_path).get(code, ())
         metadata = {}
         cover_path = ""
         poster_path = ""
@@ -4785,7 +5096,7 @@ def get_local_gallery(subscription_id, code):
                             "series": series_zh or series, "text_data": text_data_zh or text_data,
                             "title": numbered_title(code, title_zh or title or "")}
         result = {"metadata": metadata,
-                  "screenshots": list(iter_local_screenshot_addresses(connection, directories, subscription_id, code))}
+                  "screenshots": list(iter_local_screenshot_addresses(connection, directories, subscription_id, code, video_path=video_path))}
         if cover_path:
             result["cover_path"] = cover_path
         if poster_path:
@@ -4795,10 +5106,10 @@ def get_local_gallery(subscription_id, code):
         connection.close()
 
 
-def get_local_screenshot_image(subscription_id, code, position):
+def get_local_screenshot_image(subscription_id, code, position, *, video_path=""):
     connection = connect_video_database()
     try:
-        directories = local_media_directories(connection, subscription_id, code).get(code, ())
+        directories = local_media_directories(connection, subscription_id, code, video_path=video_path).get(code, ())
         for directory in directories:
             for index, path, _stamp in local_screenshot_files(connection, directory, code):
                 if index == position:
@@ -5246,8 +5557,10 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
         if not isinstance(data, dict):
             raise AppError("DMM 截图清单格式无效。")
         actress_count = upsert_dmm_actresses(connection, data.get("actressList"))
-        base_info = data.get("baseInfo")
-        base_info = json.dumps(base_info if isinstance(base_info, dict) else {}, ensure_ascii=False, sort_keys=True)
+        base = data.get("baseInfo")
+        base = base if isinstance(base, dict) else {}
+        release_date = video_library.release_date(data.get("releaseDate"), base.get("発売日"))
+        base_info = json.dumps(base, ensure_ascii=False, sort_keys=True)
         if not actress_count:
             actress_count = upsert_dmm_actresses(connection, dmm_cast_names(base_info))
         if not isinstance(data.get("picData"), (str, type(None))):
@@ -5256,16 +5569,17 @@ def dmm_screenshot_urls(connection, dmm_code, token, refresh=False, translate=No
         series, text_data, title = (value if isinstance(value, str) else "" for value in (data.get("series"), data.get("textData"), data.get("title")))
         with connection:
             connection.execute(
-                """INSERT INTO dmm_screenshot_catalog(dmm_code, urls_json, checked_at, base_info_json, series, text_data, title, response_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dmm_code) DO UPDATE SET
+                """INSERT INTO dmm_screenshot_catalog(dmm_code, urls_json, checked_at, base_info_json, series, text_data, title, response_json, release_date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dmm_code) DO UPDATE SET
                    urls_json=excluded.urls_json, checked_at=excluded.checked_at, response_json=excluded.response_json,
+                   release_date=excluded.release_date,
                    base_info_zh_json=CASE WHEN base_info_json=excluded.base_info_json THEN base_info_zh_json END,
                    series_zh=CASE WHEN series=excluded.series THEN series_zh END,
                    text_data_zh=CASE WHEN text_data=excluded.text_data THEN text_data_zh END,
                    title_zh=CASE WHEN title=excluded.title THEN title_zh END,
                    base_info_json=excluded.base_info_json, series=excluded.series, text_data=excluded.text_data, title=excluded.title""",
                 (dmm_code, json.dumps(urls), time.time(), base_info, series, text_data, title,
-                 json.dumps(response, ensure_ascii=False, separators=(",", ":"))),
+                 json.dumps(response, ensure_ascii=False, separators=(",", ":")), release_date),
             )
     else:
         response = json.loads(cached[4])
@@ -5553,9 +5867,13 @@ def write_dmm_nfo(path, original, root, title, plot, artwork, *, rebuild, actor_
             nfo_text(ET.SubElement(root, namespace + "actor"), namespace + "name", value)
             changed = True
     images = artwork or {}
-    fanart_image = images.get("fansrt")
+    fanart_image = images.get("fanart") or images.get("fansrt")
+    legacy_fanart = root.find(namespace + "fansrt")
+    if legacy_fanart is not None:
+        root.remove(legacy_fanart)
+        changed = True
     for name, value in (
-        ("title", title), ("plot", plot), ("fansrt", fanart_image),
+        ("title", title), ("plot", plot), ("fanart", fanart_image),
         ("poster", images.get("poster")), ("backdrop", fanart_image), ("clearlogo", fanart_image),
     ):
         if not value:
@@ -5681,6 +5999,16 @@ def sync_dmm_nfos(connection, row, records, subscription, settings, details, cat
                 actor_names=actor_names, actor_translations=actor_translations,
             )
             updated += written
+            if written:
+                local_metadata = read_video_metadata(video)
+                with connection:
+                    connection.execute(
+                        """UPDATE local_video_files SET library_dmm_code=?, nfo_title=?, nfo_original_title=?, nfo_date=?
+                           WHERE subscription_id=? AND code=? AND path=? AND size=? AND mtime_ns=?""",
+                        (str(dmm_code or ""), local_metadata.get("title", ""), local_metadata.get("original_title", ""),
+                         local_metadata.get("release_date", ""), subscription["id"], row["code"], path,
+                         file["size"], file["mtime_ns"]),
+                    )
             if written and allowed_sources is not None:
                 log_event(f"已更新 NFO：{nfo.name}（M-Team ID {file['mteam_id']}）。",
                           event="local_nfo_sync", subscription=performer)
@@ -5905,7 +6233,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                                 if path.suffix.casefold() in VIDEO_EXTENSIONS and path.is_file() and not path.is_symlink()
                             }
                         prefix = "" if directory_numbers[directory] == {code} else f"{code}-"
-                        cover_stem = prefix + "fansrt"
+                        cover_stem = prefix + "fanart"
                         if preferred_url and (
                             not cover or refresh or previous[:2] not in cover_sources_for_number
                             or preferred_url not in (previous[1], previous[4])
@@ -5950,7 +6278,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                         log_event(f"{code} 同目录封面处理失败：{error}", level="warning",
                                   event="local_cover_write_failed", subscription=performer)
                     if cover:
-                        images["fansrt"] = cover.name
+                        images["fanart"] = cover.name
                         try:
                             poster = sync_local_poster(
                                 connection, directory, code, prefix + "poster", cover,
@@ -6050,10 +6378,11 @@ def get_subscription_videos(subscription_id):
     if subscription is None:
         raise AppError("订阅不存在。")
     directory = subscription["download_dir"]
-    videos = scan_local_releases(directory)
+    sidecar_entries = {}
+    videos = scan_local_releases(directory, sidecar_entries=sidecar_entries)
     video_count = sum(len(items) for items in videos.values())
     records = read_json(RECORDS_FILE, {}).get(subscription_id, {})
-    rows = index_subscription_videos(subscription_id, videos, records)
+    rows = index_subscription_videos(subscription_id, videos, records, directory_entries=sidecar_entries)
     settings = get_settings()
     try:
         attach_local_cover_addresses(subscription_id, rows)
@@ -10372,6 +10701,9 @@ def scheduler_loop():
     recover_data_repairs()
     last_run = scheduler_last_run()
     next_cleanup_check = 0.0
+    next_library_backfill = 0.0
+    next_thumbnail_batch = 0.0
+    thumbnail_after = 0
     while not STOP_SCHEDULER and not DISABLED_FILE.exists():
         try:
             cooldown = read_json(MTEAM_LIMIT_FILE, {})
@@ -10381,6 +10713,9 @@ def scheduler_loop():
             request = {} if retry_pending or unfinished else pop_scan_request()
             settings = get_settings()
             due = settings.get("auto_scan", True) and time.time() - last_run >= settings.get("poll_interval_minutes", 60) * 60
+            if retry_pending or unfinished or request or due:
+                thumbnail_after = 0
+                next_thumbnail_batch = 0.0
             if retry_pending and cooldown.get("repair_job_id"):
                 run_data_repair_request({"job_id": cooldown["repair_job_id"]})
             elif unfinished or retry_pending:
@@ -10399,6 +10734,19 @@ def scheduler_loop():
             elif time.monotonic() >= next_cleanup_check:
                 next_cleanup_check = time.monotonic() + 60
                 run_due_cover_index_cleanup()
+            elif time.monotonic() >= next_library_backfill:
+                next_library_backfill = time.monotonic() + 60
+                if backfill_library_nfo_batch():
+                    next_library_backfill = time.monotonic() + 5
+            elif time.monotonic() >= next_thumbnail_batch:
+                next_thumbnail_batch = time.monotonic() + 60
+                try:
+                    after = backfill_library_thumbnails_batch(thumbnail_after)
+                    thumbnail_after = after or 0
+                    next_thumbnail_batch = time.monotonic() + (LIBRARY_THUMBNAIL_IDLE_RESWEEP if after is None else 0)
+                except (AppError, OSError, sqlite3.Error):
+                    # An optional cache must not change the current scan or repair status.
+                    pass
         except Exception as error:
             message = f"后台调度器执行异常：{error}"
             try:
@@ -10560,10 +10908,11 @@ def handle_request():
             result = get_subscription_video_cover(subscription_id, code, read_body().get("path", ""))
         elif method == "GET" and (artwork := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/(cover|poster)-image", path)):
             subscription_id, code, image_type = artwork.groups()
-            image = get_local_cover_image(subscription_id, code, poster=image_type == "poster")
+            query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
+            image = get_local_cover_image(subscription_id, code, poster=image_type == "poster", video_path=query.get("file", [""])[0])
             if image is None:
                 emit_json("404 Not Found", {"error": "暂无本地海报。" if image_type == "poster" else "暂无本地封面。"})
-            elif urllib.parse.parse_qs(os.environ.get("QUERY_STRING", "")).get("download") == ["1"]:
+            elif query.get("download") == ["1"]:
                 mime_type, data = image
                 extension = next(ext for ext, mime in cover_images.IMAGE_TYPES.items() if mime == mime_type)
                 prefix = f"{code}-" if re.fullmatch(r"[A-Z0-9]+(?:-[A-Z0-9]+)+", code) else ""
@@ -10573,14 +10922,16 @@ def handle_request():
             return
         elif method == "GET" and (gallery := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/screenshots(?:/([0-9]{1,9}))?", path)):
             subscription_id, code, position = gallery.groups()
+            query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
+            video_path = query.get("file", [""])[0]
             if position is None:
-                result = get_local_screenshots(subscription_id, code)
+                result = get_local_screenshots(subscription_id, code, video_path=video_path)
             else:
                 index = int(position)
-                image = get_local_screenshot_image(subscription_id, code, index)
+                image = get_local_screenshot_image(subscription_id, code, index, video_path=video_path)
                 if image is None:
                     emit_json("404 Not Found", {"error": "找不到这张本地截图。"})
-                elif urllib.parse.parse_qs(os.environ.get("QUERY_STRING", "")).get("download") == ["1"]:
+                elif query.get("download") == ["1"]:
                     mime_type, data = image
                     extension = next(ext for ext, mime in cover_images.IMAGE_TYPES.items() if mime == mime_type)
                     prefix = f"{code}-" if re.fullmatch(r"[A-Z0-9]+(?:-[A-Z0-9]+)+", code) else ""
@@ -10589,7 +10940,8 @@ def handle_request():
                     emit("200 OK", *image, cache_control=versioned_image_cache_control(os.environ.get("QUERY_STRING", "")))
                 return
         elif method == "GET" and (gallery := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/gallery", path)):
-            result = get_local_gallery(*gallery.groups())
+            query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
+            result = get_local_gallery(*gallery.groups(), video_path=query.get("file", [""])[0])
         elif method == "POST" and (cover_download := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/cover-download", path)):
             subscription_id, code = cover_download.groups()
             image = get_subscription_cover_download(subscription_id, code, read_body().get("path", ""))
@@ -10637,6 +10989,11 @@ def handle_request():
             result = get_activity()
         elif path == "/api/recent-videos" and method == "GET":
             result = get_recent_videos()
+        elif path == "/api/local-videos" and method == "GET":
+            query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
+            defaults = {"year": "", "resolution": "", "subscription_id": "", "keyword": "",
+                        "sort": "release", "order": "desc", "cursor": ""}
+            result = get_local_video_page(**{key: query.get(key, [default])[0] for key, default in defaults.items()})
         elif path == "/api/logs" and method == "GET":
             query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
             after_id = query.get("after_id", [None])[0]

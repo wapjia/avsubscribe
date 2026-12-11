@@ -239,7 +239,7 @@ class CoverLibraryTests(unittest.TestCase):
     def test_cover_index_cleanup_removes_stale_rows_and_preserves_video_references(self):
         _, video = self.index("a", "ABC-123", "10001", [1, 2, 1])
         root = video.parent.parent
-        old_cover = root / "ABC-123-fansrt.png"
+        old_cover = root / "ABC-123-fanart.png"
         old_cover.write_bytes(PNG)
         (root / "DEF-234.mp4").touch()
         (root / "GHI-345.mp4.!qB").touch()
@@ -255,7 +255,7 @@ class CoverLibraryTests(unittest.TestCase):
             with connection:
                 connection.executemany(
                     """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename)
-                       VALUES (?, ?, '', '', 'fansrt.png')""",
+                       VALUES (?, ?, '', '', 'fanart.png')""",
                     [(str(path), code) for path, code in kept | {(root, "ABC-123"), (detached, "PQR-789")}],
                 )
             self.assertEqual(app.clean_orphan_cover_index(), 2)
@@ -266,6 +266,43 @@ class CoverLibraryTests(unittest.TestCase):
             connection.close()
         self.assertEqual(old_cover.read_bytes(), PNG)
         self.assertTrue(video.exists())
+
+    def test_legacy_fansrt_cover_is_migrated_to_fanart_and_nfo_tag(self):
+        rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/cover")
+        legacy_cover = video.parent / "fansrt.png"
+        legacy_cover.write_bytes(PNG)
+        nfo = video.with_suffix(".nfo")
+        nfo.write_text(
+            '<movie><uniqueid type="mteam">10001</uniqueid><fansrt>fansrt.png</fansrt></movie>',
+            encoding="utf-8",
+        )
+        connection = app.connect_video_database()
+        try:
+            with connection:
+                connection.execute(
+                    """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename)
+                       VALUES (?, 'ABC-123', '10001', 'https://example.com/cover', 'fansrt.png')""",
+                    (str(video.parent),),
+                )
+        finally:
+            connection.close()
+
+        with patch.object(cover_images, "fetch_image") as fetch:
+            self.sync("a", rows)
+
+        fetch.assert_not_called()
+        self.assertEqual((video.parent / "fanart.png").read_bytes(), PNG)
+        self.assertFalse(legacy_cover.exists())
+        root = ET.parse(nfo).getroot()
+        self.assertEqual(root.findtext("fanart"), "fanart.png")
+        self.assertEqual(root.findtext("backdrop"), "fanart.png")
+        self.assertEqual(root.findtext("clearlogo"), "fanart.png")
+        self.assertIsNone(root.find("fansrt"))
+        with closing(app.connect_video_database()) as connection:
+            self.assertEqual(
+                connection.execute("SELECT filename FROM local_video_covers WHERE code='ABC-123'").fetchone()[0],
+                "fanart.png",
+            )
 
     def test_cover_index_cleanup_has_an_independent_persisted_daily_schedule(self):
         with patch.object(app.time, "time", return_value=100000.0) as clock, \
@@ -957,7 +994,7 @@ class CoverLibraryTests(unittest.TestCase):
         nfo.write_text('<movie><director>Director</director><uniqueid type="mteam">10001</uniqueid></movie>', encoding="utf-8")
         with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))):
             self.sync("a", rows)
-        self.assertEqual((video.parent / "fansrt.png").read_bytes(), PNG)
+        self.assertEqual((video.parent / "fanart.png").read_bytes(), PNG)
         self.assertEqual((video.parent / "screenshot-1.png").read_bytes(), PNG)
         with Image.open(video.parent / "poster.png") as poster:
             self.assertEqual(poster.size, (2, 2))
@@ -971,10 +1008,10 @@ class CoverLibraryTests(unittest.TestCase):
         self.assertEqual(app.get_local_cover_image("a", "ABC-123"), ("image/png", PNG))
         self.assertIsNone(app.get_local_cover_image("b", "ABC-123", poster=True))
         metadata = ET.parse(nfo)
-        self.assertEqual(metadata.findtext("fansrt"), "fansrt.png")
+        self.assertEqual(metadata.findtext("fanart"), "fanart.png")
         self.assertEqual(metadata.findtext("poster"), "poster.png")
-        self.assertEqual(metadata.findtext("backdrop"), "fansrt.png")
-        self.assertEqual(metadata.findtext("clearlogo"), "fansrt.png")
+        self.assertEqual(metadata.findtext("backdrop"), "fanart.png")
+        self.assertEqual(metadata.findtext("clearlogo"), "fanart.png")
         self.assertEqual(metadata.findtext("screenshots/screenshot"), "screenshot-1.png")
         self.assertEqual(metadata.findtext("director"), "Director")
 
@@ -998,7 +1035,7 @@ class CoverLibraryTests(unittest.TestCase):
             position={"language": "top_left", "resolution": "top_left", "year": "top_left"},
         )
         fetch.assert_not_called()
-        self.assertEqual((video.parent / "fansrt.png").read_bytes(), PNG)
+        self.assertEqual((video.parent / "fanart.png").read_bytes(), PNG)
 
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
     def test_missing_poster_is_regenerated_even_if_cover_refresh_fails(self):
@@ -1022,7 +1059,7 @@ class CoverLibraryTests(unittest.TestCase):
         with Image.open(poster) as image:
             self.assertEqual(image.size, (94, 80))
             self.assertEqual(image.getextrema(), ((0, 0), (0, 0), (255, 255)))
-        self.assertEqual((video.parent / "fansrt.png").read_bytes(), source.getvalue())
+        self.assertEqual((video.parent / "fanart.png").read_bytes(), source.getvalue())
         app.attach_local_cover_addresses("a", rows)
         self.assertIn("/poster-image?v=", rows[0]["poster_image"])
 
@@ -1043,8 +1080,8 @@ class CoverLibraryTests(unittest.TestCase):
              patch.object(cover_images, "crop_poster", return_value=PNG):
             self.sync("a", self.indexed("a"))
         self.assertEqual(sorted(path.name for path in flat.glob("*.png")),
-                         ["ABC-123-fansrt.png", "ABC-123-poster.png", "ABC-123-screenshot-1.png",
-                          "DEF-456-fansrt.png", "DEF-456-poster.png", "DEF-456-screenshot-1.png"])
+                         ["ABC-123-fanart.png", "ABC-123-poster.png", "ABC-123-screenshot-1.png",
+                          "DEF-456-fanart.png", "DEF-456-poster.png", "DEF-456-screenshot-1.png"])
 
     def test_migrates_registered_screenshot_and_nfo_without_remote_urls(self):
         rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "")
@@ -1106,7 +1143,7 @@ class CoverLibraryTests(unittest.TestCase):
                 for column in ("base_info_json", "series", "text_data", "base_info_zh_json", "series_zh", "text_data_zh",
                                "hashtag_translation_version", "title", "title_zh", "response_json"):
                     connection.execute(f"ALTER TABLE dmm_screenshot_catalog DROP COLUMN {column}")
-                connection.execute("INSERT INTO dmm_screenshot_catalog VALUES (?, ?, ?)",
+                connection.execute("INSERT INTO dmm_screenshot_catalog(dmm_code, urls_json, checked_at) VALUES (?, ?, ?)",
                                    (DMM_CODE, json.dumps([source["picData"]]), 0))
         finally:
             connection.close()
@@ -1482,7 +1519,7 @@ class CoverLibraryTests(unittest.TestCase):
             self.sync("a", rows_a)
             self.sync("b", rows_b)
             self.assertEqual(fetch.call_args_list, [unittest.mock.call("https://example.com/high")] * 2)
-        self.assertEqual(sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("fansrt.png")), ["a/ABC-123/fansrt.png", "b/ABC-123/fansrt.png"])
+        self.assertEqual(sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("fanart.png")), ["a/ABC-123/fanart.png", "b/ABC-123/fanart.png"])
         for subscription, rows in (("a", rows_a), ("b", rows_b)):
             app.attach_local_cover_addresses(subscription, rows)
             self.assertIn(f"/{subscription}/videos/ABC-123/cover-image", rows[0]["cover_image"])
@@ -1516,7 +1553,7 @@ class CoverLibraryTests(unittest.TestCase):
         self.assertEqual(app.get_local_cover_image("a", "ABC-123"), ("image/png", PNG))
         with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".gif", GIF))):
             self.sync("a", rows)
-        self.assertFalse((self.root / "a" / "ABC-123" / "fansrt.png").exists())
+        self.assertFalse((self.root / "a" / "ABC-123" / "fanart.png").exists())
         self.assertEqual(app.get_local_cover_image("a", "ABC-123"), ("image/gif", GIF))
 
     def test_uses_bound_detail_and_ignores_old_cover_directory(self):
@@ -1571,7 +1608,7 @@ class CoverLibraryTests(unittest.TestCase):
              patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))) as fetch:
             for trigger in ("manual", "scheduled"):
                 with self.subTest(trigger=trigger):
-                    file = self.root / "a" / "ABC-123" / "fansrt.png"
+                    file = self.root / "a" / "ABC-123" / "fanart.png"
                     file.unlink(missing_ok=True)
                     result = app.run_poll(trigger, "a" if trigger == "manual" else "")
                     self.assertEqual(result["state"], "completed", result["message"])
@@ -1596,7 +1633,7 @@ class CoverLibraryTests(unittest.TestCase):
             self.sync("a", rows, mteam_token="token")
             self.assertEqual([args.args[0] for args in fetch.call_args_list], [DMM_COVER, first_large, second_large])
             directory = self.root / "a" / "SSNI-208"
-            self.assertEqual(sorted(image.name for image in directory.iterdir() if image.suffix in cover_images.IMAGE_TYPES), ["fansrt.png", "poster.png", "screenshot-1.jpg", "screenshot-2.jpg"])
+            self.assertEqual(sorted(image.name for image in directory.iterdir() if image.suffix in cover_images.IMAGE_TYPES), ["fanart.png", "poster.png", "screenshot-1.jpg", "screenshot-2.jpg"])
             self.sync("a", rows, mteam_token="token")
             self.assertEqual(fetch.call_count, 3)
             (directory / "screenshot-1.jpg").unlink()
@@ -1640,7 +1677,7 @@ class CoverLibraryTests(unittest.TestCase):
                     self.sync("a", [row for row in rows if row["code"] == number], mteam_token="token")
                 self.assertEqual(fetch.call_args_list, [call(first), call(second)])
                 self.assertEqual(catalog.call_count, int(bool(dmm_code)))
-                self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
+                self.assertEqual((path.parent / "fanart.png").read_bytes(), PNG)
                 with closing(app.connect_video_database()) as connection:
                     self.assertEqual(connection.execute("SELECT source_url FROM local_video_covers WHERE code=?", (number,)).fetchone()[0], first)
 
@@ -1658,7 +1695,7 @@ class CoverLibraryTests(unittest.TestCase):
             self.sync("a", rows, mteam_token="token")
         self.assertEqual(fetch.call_args_list, [call(full_cover), call(detail_cover)])
         catalog.assert_called_once()
-        self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
+        self.assertEqual((path.parent / "fanart.png").read_bytes(), PNG)
         self.assertTrue((path.parent / "poster.png").is_file())
         self.assertFalse(any(entry["event"] == "local_cover_write_failed" for entry in app.get_logs()))
 
@@ -1672,7 +1709,7 @@ class CoverLibraryTests(unittest.TestCase):
         self.records["a"]["YMDD-173"]["local_files"][str(path)].update(dmm_code=DMM_CODE, dmm_detail_checked=True)
         for failed_full_cover in (False, True):
             with self.subTest(failed_full_cover=failed_full_cover):
-                (path.parent / "fansrt.png").unlink(missing_ok=True)
+                (path.parent / "fanart.png").unlink(missing_ok=True)
 
                 def fetch(url, **_):
                     if url == first or (url == full and failed_full_cover):
@@ -1686,7 +1723,7 @@ class CoverLibraryTests(unittest.TestCase):
                     self.sync("a", rows, mteam_token="token")
                 self.assertEqual(download.call_args_list, [call(first, mteam_id="1290647"), call(full)]
                                  + ([call(small)] if failed_full_cover else []))
-                self.assertEqual((path.parent / "fansrt.png").read_bytes(), PNG)
+                self.assertEqual((path.parent / "fanart.png").read_bytes(), PNG)
                 self.assertTrue((path.parent / "poster.png").is_file())
         self.assertFalse(any(entry["event"] == "local_cover_write_failed" for entry in app.get_logs()))
 
@@ -1839,7 +1876,7 @@ class CoverLibraryTests(unittest.TestCase):
         with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))), \
              patch.object(cover_images, "crop_poster", return_value=PNG):
             self.sync("a", rows)
-        cover_path = video.parent / "fansrt.png"
+        cover_path = video.parent / "fanart.png"
         gallery = app.get_local_gallery("a", "ABC-123")
         self.assertEqual(gallery["cover_path"], str(cover_path))
         self.assertEqual(gallery["poster_path"], str(video.parent / "poster.png"))

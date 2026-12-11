@@ -749,7 +749,7 @@ class DataRepairTests(unittest.TestCase):
             with patch.object(app.cover_images, "fetch_image", side_effect=first_download) as fetch:
                 self.run_job(path=target, code="ABC-123")
                 self.assertEqual([call.args[0] for call in fetch.call_args_list], [cover_url, screenshot_url])
-            images = [directory / name for name in ("fansrt.jpg", "poster.jpg", "screenshot-1.jpg")]
+            images = [directory / name for name in ("fanart.jpg", "poster.jpg", "screenshot-1.jpg")]
             stamps = [path.stat().st_mtime_ns for path in images]
             with patch.object(app.cover_images, "fetch_image", side_effect=unchanged) as fetch:
                 job = self.run_job(path=target, code="ABC-123")
@@ -775,9 +775,9 @@ class DataRepairTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in details.call_args_list], ["22222"] * 4)
             job = self.run_job(path=target, code="ABC-123")
             self.assertEqual(job["summary"]["image_failed"], 2)
-        self.assertEqual((directory / "fansrt.jpg").read_bytes(), new)
+        self.assertEqual((directory / "fanart.jpg").read_bytes(), new)
         self.assertEqual((directory / "screenshot-1.jpg").read_bytes(), new)
-        self.assertFalse((directory.parent / "DEF-123" / "fansrt.jpg").exists())
+        self.assertFalse((directory.parent / "DEF-123" / "fanart.jpg").exists())
 
     def test_repair_recovers_actresses_from_dmm_info_when_detail_has_empty_cached_screenshot_fields(self):
         target = self.video(identifier="22222", extra={

@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="shell">
+  <main class="shell" data-workspace-view="loading">
     <aside class="sidebar" aria-label="主菜单">
       <header class="brand-row">
         <img class="brand-mark" src="app-icon.png" alt="">
@@ -36,8 +36,9 @@
       </header>
       <div class="sidebar-heading"><span>工作区</span></div>
       <nav class="main-nav" aria-label="工作区">
-        <button class="nav-item active" data-view="all" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span><span>仪表台</span></button>
+        <button class="nav-item" data-view="all"><span class="nav-icon" aria-hidden="true">▦</span><span>仪表台</span></button>
         <button class="nav-item" data-view="actresses"><span class="nav-icon" aria-hidden="true">♀</span><span>女优</span></button>
+        <button class="nav-item" data-view="local_videos"><svg class="nav-icon library-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 15h18M8 4v5m8-5v5M8 15v5m8-5v5"/></svg><span>本地视频</span></button>
       </nav>
       <div id="mobile-subscription-bar" class="mobile-subscription-bar" hidden>
         <button id="mobile-subscription-picker" class="mobile-subscription-picker" type="button" aria-label="选择女优订阅" aria-haspopup="dialog" aria-controls="mobile-subscription-dialog" aria-expanded="false"><span id="mobile-subscription-label">选择订阅</span><span class="mobile-picker-chevron" aria-hidden="true"></span></button>
@@ -55,8 +56,9 @@
     </aside>
 
     <div class="workspace">
-      <section id="dashboard-recent" class="dashboard-recent" aria-labelledby="recent-title"><div class="section-head"><div><p class="eyebrow">本地影片</p><h2 id="recent-title">近期下载</h2></div><span id="recent-count" class="count-label"></span></div><div id="recent-videos" class="recent-videos" aria-live="polite"><p class="recent-empty">正在读取影片…</p></div></section>
-      <section id="dashboard-activity" class="activity-section dashboard-activity"><div class="section-head"><div><p class="eyebrow">下载器任务</p><h2>下载任务</h2></div><span id="activity-count" class="count-label">0 项</span></div><div class="table-wrap"><table><thead><tr><th>女优</th><th>番号</th><th>资源</th><th>状态</th><th>进度</th><th>说明</th></tr></thead><tbody id="activity-body"><tr><td colspan="6" class="empty">暂无下载任务</td></tr></tbody></table></div></section>
+      <p id="startup-loading" class="muted" role="status">正在打开工作区…</p>
+      <section id="dashboard-recent" class="dashboard-recent" aria-labelledby="recent-title" hidden><div class="section-head"><div><p class="eyebrow">本地影片</p><h2 id="recent-title">近期下载</h2></div><span id="recent-count" class="count-label"></span></div><div id="recent-videos" class="recent-videos" aria-live="polite"><p class="recent-empty">正在读取影片…</p></div></section>
+      <section id="dashboard-activity" class="activity-section dashboard-activity" hidden><div class="section-head"><div><p class="eyebrow">下载器任务</p><h2>下载任务</h2></div><span id="activity-count" class="count-label">0 项</span></div><div class="table-wrap"><table><thead><tr><th>女优</th><th>番号</th><th>资源</th><th>状态</th><th>进度</th><th>说明</th></tr></thead><tbody id="activity-body"><tr><td colspan="6" class="empty">暂无下载任务</td></tr></tbody></table></div></section>
 
       <section id="actresses-view" class="actresses-section" hidden aria-labelledby="actresses-title">
         <div class="section-head"><div><p class="eyebrow">名称管理</p><h2 id="actresses-title">女优 <span id="actress-count" class="count-label">0 位</span></h2></div><button id="add-actress" class="secondary" type="button" aria-expanded="false" aria-controls="actress-add-form">＋ 添加女优</button></div>
@@ -86,10 +88,27 @@
         <button id="actress-page-retry" class="secondary" type="button" hidden>重试</button>
       </section>
 
+      <section id="local-videos-view" class="library-section" aria-label="本地视频" hidden>
+        <div class="library-toolbar">
+          <button id="library-sort" class="secondary library-control" type="button" aria-haspopup="dialog" aria-controls="library-sort-dialog">
+            <span id="library-sort-label">按发行日期 ↓</span>
+          </button>
+          <span id="library-count" class="count-label"></span>
+          <button id="library-filter" class="icon-button library-filter" type="button" aria-haspopup="dialog" aria-controls="library-filter-dialog" aria-label="筛选影片" title="筛选影片">
+            <svg class="library-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
+          </button>
+        </div>
+        <div id="library-grid" class="library-grid"></div>
+        <div class="library-footer">
+          <p id="library-status" class="log-history-status" role="status"></p>
+          <button id="library-retry" class="secondary" type="button" hidden>重试</button>
+        </div>
+      </section>
+
       <section id="subscription-view" class="subscription-view" hidden>
         <div class="page-heading">
           <div><p class="eyebrow">订阅</p><h2 id="selected-title">选择一个订阅</h2><p id="selected-description" class="muted"></p></div>
-          <button id="subscription-details-toggle" class="secondary section-disclosure subscription-details-toggle" type="button" aria-expanded="false" aria-controls="subscription-actions subscription-summary" hidden>展开详情</button>
+          <button id="subscription-details-toggle" class="secondary section-disclosure subscription-details-toggle" type="button" aria-expanded="false" aria-label="展开详情" title="展开详情" aria-controls="subscription-actions subscription-summary" hidden></button>
           <div id="subscription-actions" class="page-actions">
             <button id="selected-repair-data" class="secondary" type="button" title="修复当前订阅全部本地视频：先将已有影片归档到各自番号目录，再逐文件核对 M-Team ID、刷新 MediaInfo、补字幕，并在视频旁保存封面、海报和截图。&#10;无匹配种子时沿用已有逐文件 ID；缺 ID 或匹配冲突时跳过并记录日志。&#10;后台执行，限流后等待并继续；不新增种子、不洗版或删除视频。">修复数据</button>
             <button id="selected-scan" class="secondary" type="button" title="立即检查当前女优订阅：同步下载器状态、扫描本地目录，并使用搜索关键字搜索 M-Team。&#10;按黑名单、番号去重及洗版设置决定是否提交新下载；核对 ID、刷新影片信息和补字幕请使用“修复数据”按钮。&#10;执行进度和结果可在下方日志查看；遇到限流时等待冷却后继续。">立即检查</button>
@@ -103,14 +122,22 @@
             <div class="existing-heading">
               <p class="eyebrow">本地目录</p>
               <div class="existing-heading-line">
-                <h2 id="existing-title" class="existing-title">已存在影片番号</h2>
+                <h2 id="existing-title" class="existing-title">本地影片</h2>
                 <span id="existing-count" class="count-label">0 个视频</span>
               </div>
             </div>
-            <button id="existing-toggle" class="secondary section-disclosure" type="button" aria-expanded="true" aria-controls="existing-content">收起列表</button>
+            <div class="existing-header-controls">
+              <button id="existing-view-mode" class="secondary existing-view-mode" type="button" aria-pressed="false" aria-label="切换到封面模式" title="切换到封面模式">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
+              </button>
+              <button id="existing-toggle" class="secondary section-disclosure" type="button" aria-expanded="true" aria-label="收起列表" title="收起列表" aria-controls="existing-content"></button>
+              <button id="existing-fullscreen" class="icon-button existing-fullscreen-button" type="button" aria-pressed="false" aria-label="全屏查看本地影片" title="全屏查看本地影片">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+              </button>
+            </div>
           </div>
           <div id="existing-content" class="existing-content">
-            <div class="list-filters">
+            <div id="existing-filters" class="list-filters">
               <div class="keyword-filter">
                 <input id="existing-keyword" type="text" placeholder="搜索番号（空格分隔）" aria-label="按番号筛选本地视频，多个关键词用空格分隔" autocomplete="off" spellcheck="false">
                 <button id="clear-existing-keyword" class="icon-button keyword-clear" type="button" aria-label="清空番号关键字" title="清空番号关键字" hidden>×</button>
@@ -125,8 +152,21 @@
       <div class="section-head settings-page-head">
         <div><p class="eyebrow">应用配置</p><h2 id="settings-title">设置</h2></div>
         <div class="settings-page-actions">
-          <a id="settings-github-link" class="text-button" href="https://github.com/wapjia/avsubscribe">GitHub 项目 <span aria-hidden="true">↗</span></a>
+          <div class="settings-project-links">
+            <a id="settings-github-link" class="text-button" href="https://github.com/wapjia/avsubscribe">GitHub 项目 <span aria-hidden="true">↗</span></a>
+            <a id="settings-mteam-link" class="text-button" href="https://kp.m-team.cc/">M-Team <span aria-hidden="true">↗</span></a>
+          </div>
           <button id="save-settings" class="secondary settings-save-top" type="button">保存设置</button>
+        </div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-heading"><h3>界面与启动</h3></div>
+        <div class="settings-row">
+          <div class="settings-control startup-page-control">
+            <label for="startup-page">默认启动页</label>
+            <select id="startup-page"><option value="dashboard">仪表台</option><option value="actresses">女优</option><option value="local_videos">本地视频</option></select>
+          </div>
+          <div class="settings-row-description"><span>保存后，下次打开应用时生效。</span></div>
         </div>
       </div>
       <div class="settings-group">
@@ -246,7 +286,7 @@
       <div class="settings-save-bar"><span>更改需要保存后才会生效。</span><button id="save-settings-footer" class="primary" type="button">保存设置</button></div>
       </section>
 
-      <section id="log-section" class="log-section" aria-labelledby="log-title">
+      <section id="log-section" class="log-section" aria-labelledby="log-title" hidden>
         <div class="section-head"><div><p class="eyebrow">后台执行日志</p><h2 id="log-title">检查日志</h2></div><div class="log-actions"><span id="log-count" class="count-label">0 条</span><button id="log-fullscreen" class="icon-button log-fullscreen-button" type="button" title="全屏查看日志" aria-label="全屏查看日志" aria-pressed="false">⛶</button><button id="clear-logs" class="text-button" type="button">清理全部日志</button></div></div>
         <div class="list-filters">
           <select id="log-category-filter" aria-label="按类型筛选日志"><option value="">全部类型</option></select>
@@ -262,6 +302,29 @@
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
+
+  <dialog id="library-filter-dialog" class="library-dialog" aria-labelledby="library-filter-title">
+    <form id="library-filter-form">
+      <div class="dialog-head"><h2 id="library-filter-title">筛选影片</h2><button class="icon-button library-dialog-close" type="button" aria-label="关闭筛选">×</button></div>
+      <div class="library-dialog-fields">
+        <div><label for="library-year">发行年份</label><select id="library-year" name="year"><option value="">全部年份</option><option value="unknown">未知年份</option></select></div>
+        <div><label for="library-resolution">分辨率</label><select id="library-resolution" name="resolution"><option value="">全部分辨率</option><option value="4k">4K</option><option value="1080p">1080p</option><option value="other">其他</option></select></div>
+        <div><label for="library-subscription">订阅女优</label><select id="library-subscription" name="subscription_id"><option value="">全部订阅</option></select></div>
+        <div><label for="library-keyword">搜索关键字</label><input id="library-keyword" type="search" name="keyword" placeholder="番号或标题（空格分隔）" maxlength="200" autocomplete="off"></div>
+      </div>
+      <div class="dialog-actions"><button class="secondary" type="reset">重置</button><button class="primary" type="submit">确定</button></div>
+    </form>
+  </dialog>
+  <dialog id="library-sort-dialog" class="library-dialog" aria-labelledby="library-sort-title">
+    <form id="library-sort-form">
+      <div class="dialog-head"><h2 id="library-sort-title">排序</h2><button class="icon-button library-dialog-close" type="button" aria-label="关闭排序">×</button></div>
+      <div class="library-dialog-fields">
+        <div><label for="library-sort-field">排序方式</label><select id="library-sort-field" name="sort"><option value="release">按发行日期</option><option value="added">按添加时间</option><option value="title">按标题</option></select></div>
+        <div><label for="library-sort-order">排序方向</label><select id="library-sort-order" name="order"><option value="desc">降序 ↓</option><option value="asc">升序 ↑</option></select></div>
+      </div>
+      <div class="dialog-actions"><button class="primary" type="submit">确定</button></div>
+    </form>
+  </dialog>
 
   <dialog id="mobile-subscription-dialog" class="mobile-subscription-dialog" aria-labelledby="mobile-subscription-dialog-title">
     <div class="mobile-subscription-dialog-head">

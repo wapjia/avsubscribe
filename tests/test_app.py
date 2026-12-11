@@ -252,9 +252,11 @@ Height : 2 160 pixels"""
         with tempfile.TemporaryDirectory() as directory:
             video = Path(directory) / "SSNI-618.mkv"
             video.touch()
-            video.with_suffix(".nfo").write_text("<movie><fileinfo><streamdetails><video><width>3840</width><height>2160</height><codec>hevc</codec></video></streamdetails></fileinfo></movie>", encoding="utf-8")
+            video.with_suffix(".nfo").write_text("<movie><title>SSNI-618 示例标题</title><originaltitle>SSNI-618 Original</originaltitle><fileinfo><streamdetails><video><width>3840</width><height>2160</height><codec>hevc</codec></video></streamdetails></fileinfo></movie>", encoding="utf-8")
             metadata = app.read_video_metadata(video)
         self.assertEqual((metadata["width"], metadata["height"]), (3840, 2160))
+        self.assertEqual(metadata["title"], "SSNI-618 示例标题")
+        self.assertEqual(metadata["original_title"], "SSNI-618 Original")
         self.assertEqual(app.release_rank("SSNI-618", metadata), (2, 0, 2))
 
     def test_best_candidate_uses_rank_then_seeders_then_date(self):
@@ -939,7 +941,7 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
                     """INSERT INTO local_video_covers(
                            directory, code, source_id, source_url, filename, poster_filename, poster_crop_version
                        ) VALUES ('/media/ABC-123', 'ABC-123', '1', 'https://example.com/cover',
-                                 'fansrt.jpg', 'poster.jpg', 12)"""
+                                 'fanart.jpg', 'poster.jpg', 12)"""
                 )
         app.save_settings({"poster_year_watermark": False})
         with closing(app.connect_video_database()) as connection:
@@ -2316,6 +2318,13 @@ class DownloaderTests(unittest.TestCase):
                 return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 return FakeResponse(b"Ok.")
+            if "/torrents/files?" in path:
+                return FakeResponse(json.dumps([
+                    {"index": 0, "name": "demo.mkv"},
+                    {"index": 1, "name": "demo.srt"},
+                ]).encode())
+            if path.endswith("/torrents/filePrio") or path.endswith("/torrents/start"):
+                return FakeResponse(b"")
             if "/torrents/info" in path:
                 return FakeResponse(json.dumps([{"hash": info_hash, "name": "demo", "progress": .4, "state": "downloading", "save_path": "/media/adult", "content_path": "/media/adult/demo.mkv"}]).encode())
             raise AssertionError(path)
@@ -2327,8 +2336,44 @@ class DownloaderTests(unittest.TestCase):
             task = client.list_tasks()[info_hash]
         add_request = next(item for item in calls if item.full_url.endswith("/torrents/add"))
         self.assertIn(b"/media/adult", add_request.data)
+        self.assertIn(b'name="paused"\r\n\r\ntrue\r\n', add_request.data)
+        priority_request = next(item for item in calls if item.full_url.endswith("/torrents/filePrio"))
+        self.assertIn(b"id=1", priority_request.data)
+        self.assertIn(b"priority=0", priority_request.data)
+        self.assertLess(calls.index(priority_request), next(index for index, item in enumerate(calls) if item.full_url.endswith("/torrents/start")))
         self.assertEqual(task["save_path"], "/vol2/1000/media/adult")
         self.assertEqual(task["content_path"], "/vol2/1000/media/adult/demo.mkv")
+
+    def test_qbittorrent_does_not_start_a_new_task_without_video_files(self):
+        raw_torrent = torrent_bytes()
+        info_hash = app.torrent_info_hash(raw_torrent)
+        calls = []
+
+        def fake_open(request, timeout=30):
+            calls.append(request)
+            path = request.full_url.split("nas:8080", 1)[-1]
+            if path.endswith("/auth/login"):
+                return FakeResponse(b"Ok.", headers={"Set-Cookie": "SID=abc"})
+            if path.endswith("/torrents/categories"):
+                return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
+            if path.endswith("/torrents/add"):
+                return FakeResponse(b"Ok.")
+            if "/torrents/files?" in path:
+                return FakeResponse(json.dumps([{"index": 0, "name": "demo.srt"}]).encode())
+            if path.endswith("/torrents/delete"):
+                return FakeResponse(b"")
+            raise AssertionError(path)
+
+        client = app.Downloader({"type": "qbittorrent", "url": "http://nas:8080", "username": "u", "password": "p"})
+        with patch.object(app.urllib.request, "urlopen", side_effect=fake_open):
+            with self.assertRaisesRegex(app.AppError, "没有可识别的视频文件"):
+                client.add(raw_torrent, "demo", "/video")
+        add_request = next(item for item in calls if item.full_url.endswith("/torrents/add"))
+        delete_request = next(item for item in calls if item.full_url.endswith("/torrents/delete"))
+        self.assertIn(b'name="paused"\r\n\r\ntrue\r\n', add_request.data)
+        self.assertIn(b"deleteFiles=false", delete_request.data)
+        self.assertFalse(any(item.full_url.endswith("/torrents/start") for item in calls))
+        self.assertFalse(any(item.full_url.endswith("/torrents/resume") for item in calls))
 
     def test_qbittorrent_login_add_list_and_remove(self):
         raw_torrent = torrent_bytes()
@@ -2346,6 +2391,10 @@ class DownloaderTests(unittest.TestCase):
                 return FakeResponse(json.dumps({"AV订阅": {"name": "AV订阅"}}).encode())
             if path.endswith("/torrents/add"):
                 return FakeResponse(b"Ok.")
+            if "/torrents/files?" in path:
+                return FakeResponse(json.dumps([{"index": 0, "name": "demo.mp4"}]).encode())
+            if path.endswith("/torrents/start"):
+                return FakeResponse(b"")
             if "/torrents/info" in path:
                 return FakeResponse(json.dumps([{"hash": info_hash, "name": "demo", "progress": 1, "state": "uploading", "save_path": "/video", "tags": "AV订阅-馒头", "category": "AV订阅"}]).encode())
             if path.endswith("/torrents/delete"):
@@ -2487,7 +2536,7 @@ class DownloaderTests(unittest.TestCase):
                 ("sub1", "IPX-002", video_path),
             ).fetchone()
             self.assertEqual(row[0], "c" * 40)
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
         finally:
             connection.close()
 
@@ -2766,6 +2815,10 @@ class DownloaderTests(unittest.TestCase):
             if path.endswith("/torrents/add"):
                 result = {"added_torrent_ids": [info_hash], "failure_count": 0, "pending_count": 0, "success_count": 1}
                 return FakeResponse(json.dumps(result).encode())
+            if "/torrents/files?" in path:
+                return FakeResponse(json.dumps([{"index": 0, "name": "demo.mp4"}]).encode())
+            if path.endswith("/torrents/start"):
+                return FakeResponse(b"")
             raise AssertionError(path)
 
         client = app.Downloader({"type": "qbittorrent", "url": "http://nas:8080", "username": "u", "password": "p"})
@@ -3752,10 +3805,21 @@ class UpgradeTests(unittest.TestCase):
             waiting_states.append(app.get_status())
             clock[0] += seconds
 
+        wait_for_deadline = app.wait_for_check_deadline
+
+        def observe_countdown(deadline):
+            # Only record countdown sleeps, not retries for atomic file replacement on Windows.
+            with patch.object(app.time, "sleep", side_effect=fake_sleep):
+                wait_for_deadline(deadline)
+
         app.MTEAM_POLL_CACHE.active = {"details": {}, "options": {}}
         app.MTEAM_POLL_CACHE.performer = "Actress"
         try:
-            with patch.object(app, "MTEAM_DEFAULT_COOLDOWN", 60), patch.object(app.time, "time", side_effect=lambda: clock[0]), patch.object(app.time, "sleep", side_effect=fake_sleep), patch.object(app, "mteam_request", side_effect=[(limited, {}), (success, {})]) as request:
+            with patch.object(app, "MTEAM_DEFAULT_COOLDOWN", 60), patch.object(
+                app.time, "time", side_effect=lambda: clock[0]
+            ), patch.object(app, "wait_for_check_deadline", side_effect=observe_countdown), patch.object(
+                app, "mteam_request", side_effect=[(limited, {}), (success, {})]
+            ) as request:
                 self.assertEqual(app.mteam_search("Actress ltx", "token"), [])
         finally:
             app.MTEAM_POLL_CACHE.active = None
@@ -3984,7 +4048,9 @@ class UpgradeTests(unittest.TestCase):
         candidate = {"id": "new", "code": "IPX-811", "title": "IPX-811 4K 中文 x265", "rank": [2, 1, 2], "seeders": 8, "created": "2026"}
         records = {}
         downloader = FakeDownloader("newhash")
-        with patch.object(app, "mteam_search", return_value=[candidate]), patch.object(app, "fetch_torrent", return_value=torrent_bytes()):
+        with patch.object(app, "mteam_search", return_value=[candidate]), patch.object(
+            app, "fetch_torrent", return_value=torrent_bytes()
+        ), patch.object(app, "mteam_subtitle_download", return_value={"status": "not_found"}):
             app.process_subscription(subscription, records, {"mteam_token": "token"}, downloader, [])
         self.assertTrue(old_path.exists())
         self.assertIn("pending", records["sub"]["IPX-811"])

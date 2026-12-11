@@ -1,7 +1,7 @@
 #!/bin/sh
 
 APP_ROOT="${AVSUB_APP_ROOT:-/var/apps/AVSubscribe/target}"
-APP_STATE="${TRIM_PKGVAR:-/var/apps/AVSubscribe/var}"
+APP_STATE="${TRIM_PKGVAR:-${AVSUB_DATA_DIR:-/var/apps/AVSubscribe/var}}"
 if [ -e "$APP_STATE/disabled" ]; then
   printf 'Status: 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n应用当前已停用'
   exit 0
@@ -12,6 +12,23 @@ case "$URI_NO_QUERY" in
   *index.cgi*) REL_PATH="${URI_NO_QUERY#*index.cgi}" ;;
 esac
 case "$REL_PATH" in
+  /api/local-video-thumbnails/*)
+    NAME="${REL_PATH#/api/local-video-thumbnails/}"
+    KEY="${NAME%.jpg}"
+    case "$KEY" in
+      ''|*[!0-9a-f]*) KEY="" ;;
+    esac
+    if [ "${REQUEST_METHOD:-GET}" = GET ] && [ "$NAME" = "$KEY.jpg" ] && [ "${#KEY}" -eq 64 ]; then
+      SHARD="${KEY%"${KEY#??}"}"
+      THUMBNAIL="$APP_STATE/local-video-thumbnails/$SHARD/$NAME"
+      if [ -f "$THUMBNAIL" ] && [ ! -L "$THUMBNAIL" ]; then
+        printf 'Content-Type: image/jpeg\r\nCache-Control: private, max-age=31536000, immutable\r\n\r\n'
+        exec cat "$THUMBNAIL"
+      fi
+    fi
+    printf 'Status: 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\r\nNot Found'
+    exit 0
+    ;;
   /api/*) PATH_INFO="$REL_PATH"; export PATH_INFO; exec python3 "$APP_ROOT/bin/app.py" ;;
   /vendor/*) PATH_INFO="$REL_PATH"; export PATH_INFO; exec python3 "$APP_ROOT/bin/app.py" ;;
   ""|/|/index.html) FILE="index.html" ;;

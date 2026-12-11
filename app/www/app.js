@@ -15,6 +15,14 @@ const appVersionButton = $("#app-version");
 const appUpdatePanel = $("#app-update-panel");
 const githubReleasesUrl = "https://github.com/wapjia/avsubscribe/releases";
 const githubReleaseVersion = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/;
+const EXISTING_VIDEO_VIEW_MODE_KEY = "avsubscribe-existing-video-view-mode";
+function readExistingVideoViewMode() {
+  try {
+    return localStorage.getItem(EXISTING_VIDEO_VIEW_MODE_KEY) === "covers" ? "covers" : "list";
+  } catch {
+    return "list";
+  }
+}
 let appUpdateRequest = null;
 let subscriptions = [];
 let activity = [];
@@ -23,14 +31,28 @@ let logEntries = [];
 const expandedResponseLogs = new Set();
 const submittingChecks = new Set();
 let toastTimer = 0;
-let activeView = "all";
+let activeView = "";
 let selectedSubscriptionId = "";
 let existingVideos = [];
 let existingForId = "";
+let existingForDirectory = "";
 let existingVideoCount = 0;
 let existingVideosLoading = false;
 let existingVideosError = "";
-let existingVideosRequest = 0;
+let existingVideosRequest = null;
+const existingVideoSnapshots = new Map();
+const EXISTING_VIDEO_CACHE_MS = 30_000;
+const EXISTING_VIDEO_CACHE_LIMIT = 6;
+let existingVideoViewMode = readExistingVideoViewMode();
+const libraryQuery = { year: "", resolution: "", subscription_id: "", keyword: "", sort: "release", order: "desc" };
+const librarySortNames = { release: "按发行日期", added: "按添加时间", title: "按标题" };
+const startupViews = { dashboard: "all", actresses: "actresses", local_videos: "local_videos" };
+let libraryVisible = false;
+let libraryRequest = null;
+let libraryCursor = null;
+let libraryPrefetchAnchor = null;
+let libraryPrefetchScheduled = false;
+const libraryCodes = new Set();
 let actresses = [];
 let actressGroups = [];
 let actressNames = [];
@@ -705,7 +727,7 @@ function appendGalleryMetadata(metadata) {
   coverGalleryImages.append(details);
 }
 
-async function openCoverViewer(code, url, subscriptionId, coverPathKey, videoPath = "") {
+async function openCoverViewer(code, url, subscriptionId, coverPathKey, videoPath = "", { scoped = false } = {}) {
   const load = ++coverGalleryLoad;
   $("#cover-title").textContent = code;
   coverOpenMessage.hidden = true;
@@ -722,7 +744,8 @@ async function openCoverViewer(code, url, subscriptionId, coverPathKey, videoPat
   coverGallery.scrollTop = 0;
   coverGallery.focus({ preventScroll: true });
 
-  const galleryRequest = api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos/${encodeURIComponent(code)}/gallery`);
+  const versionQuery = scoped && videoPath ? `?${new URLSearchParams({ file: videoPath })}` : "";
+  const galleryRequest = api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos/${encodeURIComponent(code)}/gallery${versionQuery}`);
   const coverPath = coverPathKey ? galleryRequest.then((gallery) => gallery[coverPathKey], () => "") : "";
   appendGalleryImage("封面", url, false, coverPath, videoPath);
   try {
@@ -1588,18 +1611,24 @@ function renderPage() {
   const settings = activeView === "settings";
   const all = activeView === "all";
   const actressPage = activeView === "actresses";
+  const libraryPage = activeView === "local_videos";
+  const subscriptionPage = activeView === "subscription";
+  const showLogs = all || subscriptionPage;
+  $(".shell").dataset.workspaceView = activeView || "loading";
+  $("#startup-loading").hidden = Boolean(activeView);
   if (!actressPage) actressProfileQueue.clear();
-  const profileView = actressPage ? "#actresses-view" : activeView === "subscription" ? "#subscription-view" : null;
+  const profileView = actressPage ? "#actresses-view" : subscriptionPage ? "#subscription-view" : null;
   if (actressProfileAnchor && !actressProfileAnchor.closest("#subscription-menu")
     && (!profileView || !actressProfileAnchor.closest(profileView))) hideActressProfile();
   $("#settings-view").hidden = !settings;
   $("#actresses-view").hidden = !actressPage;
-  $("#subscription-view").hidden = settings || all || actressPage;
+  $("#subscription-view").hidden = !subscriptionPage;
+  $("#local-videos-view").hidden = !libraryPage;
   $("#dashboard-recent").hidden = !all;
   $("#dashboard-activity").hidden = !all;
-  $("#mobile-subscription-bar").hidden = settings || actressPage;
-  $("#log-section").hidden = settings || actressPage;
-  $("#clear-logs").hidden = settings || actressPage || (activeView === "subscription" && !subscriptions.some((item) => item.id === selectedSubscriptionId));
+  $("#mobile-subscription-bar").hidden = !showLogs;
+  $("#log-section").hidden = !showLogs;
+  $("#clear-logs").hidden = !showLogs || (subscriptionPage && !subscriptions.some((item) => item.id === selectedSubscriptionId));
   $("#clear-logs").textContent = activeView === "subscription" ? "清理当前女优日志" : "清理全部日志";
   for (const button of document.querySelectorAll(".nav-item")) {
     const active = button.dataset.view === activeView;
@@ -1607,7 +1636,7 @@ function renderPage() {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-  const selected = subscriptions.find((item) => item.id === selectedSubscriptionId);
+  const selected = subscriptionPage ? subscriptions.find((item) => item.id === selectedSubscriptionId) : null;
   renderSubscriptionTitle(selected);
   $("#subscription-details-toggle").hidden = !selected;
   const description = $("#selected-description");
@@ -1651,9 +1680,12 @@ function renderPage() {
       item.append(label, value);
       summary.append(item);
     }
-    if (existingForId !== selected.id) loadExistingVideos(selected.id);
+    if (existingForId !== selected.id || existingForDirectory !== selected.download_dir) loadExistingVideos(selected.id);
   } else {
+    existingVideosRequest?.abort();
+    existingVideosRequest = null;
     existingForId = "";
+    existingForDirectory = "";
     existingVideos = [];
     existingVideoCount = 0;
     existingVideosLoading = false;
@@ -1669,12 +1701,15 @@ function renderPage() {
     lastLogScopeKey = scopeKey;
     void reloadLogsForFilters();
   }
+  setLibraryVisible(libraryPage);
 }
 
 function setSubscriptionDetailsExpanded(expanded) {
   const button = $("#subscription-details-toggle");
   button.setAttribute("aria-expanded", String(expanded));
-  button.textContent = expanded ? "收起详情" : "展开详情";
+  const label = expanded ? "收起详情" : "展开详情";
+  button.setAttribute("aria-label", label);
+  button.title = label;
 }
 
 function showSubscription(id) {
@@ -1712,14 +1747,16 @@ async function openVideoNfo(subscriptionId, code, file) {
   }
 }
 
-function galleryThumbnail(item, subscriptionId) {
+function galleryThumbnail(item, subscriptionId, { library = false } = {}) {
   const poster = item.poster_image ? appUrl(item.poster_image) : "";
   const localCover = item.cover_image ? appUrl(item.cover_image) : "";
   const remoteCover = sortCoverFiles(item.files || []).find((file) => /^https?:\/\//i.test(file.cover_url || ""))?.cover_url || "";
   const preview = item.screenshot_thumbnail ? appUrl(item.screenshot_thumbnail) : "";
   const covers = [localCover, remoteCover].filter(Boolean);
-  preloadCover(covers[0]);
-  const thumbnails = [...new Set([poster, ...covers, preview].filter(Boolean))];
+  const smallSource = { poster, cover: localCover, screenshot: preview }[item.thumbnail_source];
+  const smallImage = smallSource && item.thumbnail_image ? appUrl(item.thumbnail_image) : "";
+  const originalFor = (url) => smallImage && url === smallImage ? smallSource : url;
+  const thumbnails = [...new Set([smallImage, poster, ...covers, preview].filter(Boolean))];
   const failed = new Set();
   let displayed = "";
   const thumbnail = document.createElement("button");
@@ -1731,11 +1768,11 @@ function galleryThumbnail(item, subscriptionId) {
   image.loading = "lazy";
   image.decoding = "async";
   image.referrerPolicy = "no-referrer";
-  const isCoverFallback = () => Boolean(displayed && displayed !== poster && covers.includes(displayed));
+  const isCoverFallback = () => Boolean(displayed && covers.includes(originalFor(displayed)));
   function showNextThumbnail() {
     displayed = thumbnails.shift() || "";
     thumbnail.classList.remove("is-landscape-cover");
-    thumbnail.classList.toggle("is-poster", Boolean(displayed && displayed === poster) || isCoverFallback());
+    thumbnail.classList.toggle("is-poster", Boolean(displayed && originalFor(displayed) === poster) || isCoverFallback());
     if (displayed) {
       image.src = displayed;
       thumbnail.append(image);
@@ -1752,19 +1789,137 @@ function galleryThumbnail(item, subscriptionId) {
     showNextThumbnail();
   });
   showNextThumbnail();
-  thumbnail.addEventListener("mouseenter", () => {
-    showCoverHoverPreview(thumbnail, [displayed, ...covers, poster].filter((url) => url && !failed.has(url)));
-  });
-  thumbnail.addEventListener("mouseleave", hideCoverHoverPreview);
+  if (!library) {
+    thumbnail.addEventListener("mouseenter", () => {
+      showCoverHoverPreview(thumbnail, [displayed, ...covers, poster].filter((url) => url && !failed.has(url)));
+    });
+    thumbnail.addEventListener("mouseleave", hideCoverHoverPreview);
+  }
   thumbnail.addEventListener("click", () => {
     hideCoverHoverPreview();
     const coverUrl = (displayed && !failed.has(displayed))
-      ? displayed
+      ? originalFor(displayed)
       : [...covers, poster].find((url) => url && !failed.has(url)) || "";
-    const pathKey = coverUrl === localCover ? "cover_path" : coverUrl === poster ? "poster_path" : "";
-    openCoverViewer(item.code, coverUrl, subscriptionId, pathKey, item.files?.[0]?.path || "");
+    const pathKey = !coverUrl ? "" : coverUrl === localCover ? "cover_path" : coverUrl === poster ? "poster_path" : "";
+    openCoverViewer(item.code, coverUrl, subscriptionId, pathKey, item.video_path || item.files?.[0]?.path || "", { scoped: library });
   });
   return thumbnail;
+}
+
+function libraryHasFilters() {
+  return Boolean(libraryQuery.year || libraryQuery.resolution || libraryQuery.subscription_id || libraryQuery.keyword);
+}
+
+function renderLibraryControls() {
+  $("#library-sort-label").textContent = `${librarySortNames[libraryQuery.sort]} ${libraryQuery.order === "asc" ? "↑" : "↓"}`;
+  const filter = $("#library-filter");
+  const applied = libraryHasFilters();
+  filter.classList.toggle("is-filtered", applied);
+  filter.title = applied ? "筛选影片（已启用）" : "筛选影片";
+  filter.setAttribute("aria-label", filter.title);
+}
+
+function updateLibraryFilterOptions(filters) {
+  const fill = (id, entries, fallbackName, currentFilter) => {
+    const select = $(id);
+    const current = $("#library-filter-dialog").open ? select.value : currentFilter;
+    const oldLabel = [...select.options].find((option) => option.value === current)?.text;
+    select.replaceChildren(new Option(fallbackName, ""), ...entries.map(([value, label]) => new Option(label, value)));
+    if (current && !entries.some(([value]) => value === current)) select.append(new Option(oldLabel || current, current));
+    select.value = current;
+  };
+  fill("#library-year", [...filters.years.filter((year) => year !== "unknown").map((year) => [year, year]),
+    ["unknown", "未知年份"]], "全部年份", libraryQuery.year);
+  fill("#library-subscription", filters.subscriptions.map(({ id, name }) => [id, name]), "全部订阅", libraryQuery.subscription_id);
+}
+
+function scheduleLibraryPrefetch() {
+  if (!libraryVisible || !libraryCursor || libraryPrefetchScheduled) return;
+  libraryPrefetchScheduled = true;
+  requestAnimationFrame(() => {
+    libraryPrefetchScheduled = false;
+    if (!libraryVisible || !libraryCursor || libraryRequest || !$("#library-retry").hidden) return;
+    // Load page two immediately. Each later request waits until the last page starts entering view.
+    if (!libraryPrefetchAnchor || libraryPrefetchAnchor.getBoundingClientRect().top <= window.innerHeight) {
+      void loadLibraryPage({ append: true });
+    }
+  });
+}
+
+async function loadLibraryPage({ append = false } = {}) {
+  if (!libraryVisible || (append && (libraryRequest || !libraryCursor))) return;
+  libraryRequest?.abort();
+  const request = new AbortController();
+  libraryRequest = request;
+  const grid = $("#library-grid");
+  const status = $("#library-status");
+  const retry = $("#library-retry");
+  const count = $("#library-count");
+  retry.hidden = true;
+  if (!append) {
+    libraryCursor = null;
+    libraryPrefetchAnchor = null;
+    libraryCodes.clear();
+    grid.setAttribute("aria-busy", "true");
+    grid.replaceChildren();
+    count.textContent = "";
+  }
+  status.textContent = append ? "正在加载更多影片…" : "正在读取本地视频…";
+  const params = new URLSearchParams(libraryQuery);
+  const cursor = append ? libraryCursor : null;
+  if (cursor) params.set("cursor", cursor);
+  try {
+    const result = await api(`/api/local-videos?${params}`, { signal: request.signal });
+    if (libraryRequest !== request) return;
+    if (result.filters) updateLibraryFilterOptions(result.filters);
+    const cards = document.createDocumentFragment();
+    for (const item of result.videos) {
+      if (libraryCodes.has(item.code)) continue;
+      libraryCodes.add(item.code);
+      const card = document.createElement("article");
+      card.className = "library-card";
+      const poster = galleryThumbnail(item, item.subscription_id, { library: true });
+      poster.classList.add("library-card-image");
+      const title = document.createElement("span");
+      title.className = "library-card-title";
+      title.textContent = item.title || item.code;
+      title.title = title.textContent;
+      card.append(poster, title);
+      cards.append(card);
+    }
+    if (append && cards.firstElementChild) libraryPrefetchAnchor = cards.firstElementChild;
+    grid.append(cards);
+    count.textContent = `${result.total} 部`;
+    libraryCursor = result.next_cursor && result.next_cursor !== cursor ? result.next_cursor : null;
+    status.textContent = libraryCursor ? "向下滚动加载更多影片" : libraryCodes.size ? "已加载全部影片"
+      : libraryHasFilters() ? "没有符合筛选条件的影片。" : "暂未找到已识别番号的本地影片。";
+  } catch (error) {
+    if (libraryRequest !== request) return;
+    status.textContent = `读取本地视频失败：${error.message}`;
+    retry.hidden = false;
+  } finally {
+    if (libraryRequest === request) {
+      libraryRequest = null;
+      grid.setAttribute("aria-busy", "false");
+      scheduleLibraryPrefetch();
+    }
+  }
+}
+
+function setLibraryVisible(visible) {
+  if (libraryVisible === visible) return;
+  libraryVisible = visible;
+  if (visible) {
+    renderLibraryControls();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    void loadLibraryPage();
+  } else {
+    libraryRequest?.abort();
+    libraryRequest = null;
+    for (const id of ["#library-filter-dialog", "#library-sort-dialog"]) {
+      if ($(id).open) $(id).close();
+    }
+  }
 }
 
 function renderVideoNumber(code) {
@@ -1802,6 +1957,16 @@ function renderExistingVideos({ preserveScroll = false } = {}) {
   const visibleCount = visibleVideos.reduce((count, item) => count + (item.files || []).length, 0);
   $("#existing-count").textContent = query.trim() && existingVideos.length
     ? `${visibleCount} / ${existingVideoCount} 个视频` : `${existingVideoCount} 个视频`;
+  const modeButton = $("#existing-view-mode");
+  const targetMode = existingVideoViewMode === "list" ? "covers" : "list";
+  const modeLabel = targetMode === "covers" ? "切换到封面模式" : "切换到列表模式";
+  modeButton.setAttribute("aria-pressed", String(existingVideoViewMode === "covers"));
+  modeButton.setAttribute("aria-label", modeLabel);
+  modeButton.title = modeLabel;
+  modeButton.innerHTML = targetMode === "covers"
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg>';
+  $("#existing-content .table-wrap").classList.toggle("cover-mode", existingVideoViewMode === "covers");
   if (!visibleVideos.length) {
     const row = document.createElement("tr");
     row.className = "existing-empty-row";
@@ -1813,6 +1978,38 @@ function renderExistingVideos({ preserveScroll = false } = {}) {
       existingVideoCount > 0 ? `已扫描到 ${existingVideoCount} 个视频文件，但未能从文件名或所在文件夹识别番号。` : "暂未找到本地视频。");
     row.append(cell);
     body.replaceChildren(row);
+    return;
+  }
+  if (existingVideoViewMode === "covers") {
+    for (const item of visibleVideos) {
+      const row = document.createElement("tr");
+      row.className = "existing-cover-card-row";
+      const cell = document.createElement("td");
+      cell.colSpan = 4;
+      const card = document.createElement("article");
+      card.className = "existing-cover-card";
+      const thumbnail = galleryThumbnail(item, selectedSubscriptionId);
+      thumbnail.classList.add("existing-cover-card-image");
+      card.append(thumbnail);
+      const code = document.createElement("strong");
+      code.className = "existing-cover-card-code";
+      code.textContent = item.code || "";
+      const title = document.createElement("span");
+      title.className = "existing-cover-card-title";
+      const rawTitle = String(item.title || item.files?.[0]?.title || item.files?.[0]?.name || "").trim();
+      const escapedCode = String(item.code || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      title.textContent = rawTitle
+        .replace(new RegExp(`^\\s*${escapedCode}[\\s._·:：-]*`, "i"), "")
+        .replace(/\.[^./\\]+$/, "")
+        .trim() || " ";
+      card.append(code, title);
+      cell.append(card);
+      row.append(cell);
+      rows.append(row);
+    }
+    const scrollTop = window.scrollY;
+    body.replaceChildren(rows);
+    if (preserveScroll && window.scrollY !== scrollTop) window.scrollTo({ top: scrollTop, behavior: "instant" });
     return;
   }
   for (const item of visibleVideos) {
@@ -1971,38 +2168,85 @@ function renderExistingVideos({ preserveScroll = false } = {}) {
   if (preserveScroll && window.scrollY !== scrollTop) window.scrollTo({ top: scrollTop, behavior: "instant" });
 }
 
+function setExistingVideoViewMode(mode) {
+  existingVideoViewMode = mode === "covers" ? "covers" : "list";
+  try {
+    localStorage.setItem(EXISTING_VIDEO_VIEW_MODE_KEY, existingVideoViewMode);
+  } catch {
+    // Keep the current page usable when browser storage is unavailable.
+  }
+  renderExistingVideos({ preserveScroll: true });
+}
+
+function setExistingFullscreen(enabled) {
+  const section = $("#subscription-view .existing-section");
+  const button = $("#existing-fullscreen");
+  section.classList.toggle("is-fullscreen", enabled);
+  document.body.classList.toggle("existing-fullscreen-open", enabled);
+  button.setAttribute("aria-pressed", String(enabled));
+  button.setAttribute("aria-label", enabled ? "退出本地影片全屏" : "全屏查看本地影片");
+  button.title = enabled ? "退出全屏（Esc）" : "全屏查看本地影片";
+  button.innerHTML = enabled
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m8 8-5-5m0 5V3h5m8 5 5-5m0 5V3h-5M8 16l-5 5m0-5v5h5m8-5 5 5m0-5v5h-5"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>';
+  if (enabled) $("#existing-keyword").focus({ preventScroll: true });
+  scheduleLogViewportFill();
+}
+
 async function loadExistingVideos(subscriptionId, { keepRows = false } = {}) {
-  const request = ++existingVideosRequest;
-  const preserveRows = keepRows && existingForId === subscriptionId;
+  const subscription = subscriptions.find((item) => item.id === subscriptionId);
+  if (activeView !== "subscription" || !subscription || selectedSubscriptionId !== subscriptionId) return;
+  const directory = subscription.download_dir;
+  const snapshot = existingVideoSnapshots.get(subscriptionId);
+  const cached = snapshot?.directory === directory ? snapshot : null;
+  const reuse = cached && !keepRows && Date.now() - cached.loadedAt < EXISTING_VIDEO_CACHE_MS;
+  const preserveRows = keepRows && existingForId === subscriptionId && existingForDirectory === directory;
+  existingVideosRequest?.abort();
+  existingVideosRequest = null;
   if (!preserveRows) {
-    existingVideos = [];
-    existingVideoCount = 0;
+    existingVideos = cached?.videos || [];
+    existingVideoCount = cached?.videoCount || 0;
   }
   existingForId = subscriptionId;
-  existingVideosLoading = true;
+  existingForDirectory = directory;
+  existingVideosLoading = !reuse;
   existingVideosError = "";
   if (!preserveRows) renderExistingVideos();
+  if (reuse) {
+    existingVideoSnapshots.delete(subscriptionId);
+    existingVideoSnapshots.set(subscriptionId, cached);
+    return;
+  }
+  const request = new AbortController();
+  existingVideosRequest = request;
   try {
-    const result = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos`);
-    if (selectedSubscriptionId !== subscriptionId || request !== existingVideosRequest) return;
+    const result = await api(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/videos`, { signal: request.signal });
+    if (request !== existingVideosRequest) return;
     existingVideos = result.videos || [];
     existingVideoCount = result.video_count || 0;
-    const subscription = subscriptions.find((item) => item.id === subscriptionId);
-    if (subscription) subscription.video_count = existingVideos.reduce((count, item) => count + (item.files || []).length, 0);
+    existingVideoSnapshots.delete(subscriptionId);
+    existingVideoSnapshots.set(subscriptionId, { directory, loadedAt: Date.now(), videos: existingVideos, videoCount: existingVideoCount });
+    if (existingVideoSnapshots.size > EXISTING_VIDEO_CACHE_LIMIT) {
+      existingVideoSnapshots.delete(existingVideoSnapshots.keys().next().value);
+    }
+    const current = subscriptions.find((item) => item.id === subscriptionId);
+    if (current) current.video_count = existingVideos.reduce((count, item) => count + (item.files || []).length, 0);
     for (const label of document.querySelectorAll(".subscription-nav-label")) {
-      if (subscription && label.dataset.subscriptionId === subscriptionId) {
-        label.textContent = `${subscription.performer}(${Number(subscription.video_count) || 0})`;
-        label.title = `本地影片 ${Number(subscription.video_count) || 0} 个（按视频文件统计）`;
+      if (current && label.dataset.subscriptionId === subscriptionId) {
+        label.textContent = `${current.performer}(${Number(current.video_count) || 0})`;
+        label.title = `本地影片 ${Number(current.video_count) || 0} 个（按视频文件统计）`;
       }
     }
     existingVideosLoading = false;
-    renderExistingVideos({ preserveScroll: preserveRows });
+    renderExistingVideos({ preserveScroll: preserveRows || Boolean(cached) });
   } catch (error) {
-    if (selectedSubscriptionId === subscriptionId && request === existingVideosRequest) {
+    if (request === existingVideosRequest) {
       existingVideosLoading = false;
       existingVideosError = `读取目录失败：${error.message}`;
-      if (!preserveRows || !existingVideos.length) renderExistingVideos();
+      if (!existingVideos.length) renderExistingVideos();
     }
+  } finally {
+    if (request === existingVideosRequest) existingVideosRequest = null;
   }
 }
 
@@ -2916,8 +3160,9 @@ async function refresh() {
     if (revision === taskStateRevision) {
       renderStatus(status);
       renderDataRepairStatus(repairs);
-      if (selectedSubscriptionId && ["completed", "failed", "stopped"].includes(status.state) && ["running", "queued", "waiting_retry"].includes(lastStatusState)) {
-        loadExistingVideos(selectedSubscriptionId, { keepRows: true });
+      if (["completed", "failed", "stopped"].includes(status.state) && ["running", "queued", "waiting_retry"].includes(lastStatusState)) {
+        existingVideoSnapshots.clear();
+        if (activeView === "subscription") loadExistingVideos(selectedSubscriptionId, { keepRows: true });
       }
       lastStatusState = status.state;
     }
@@ -3047,6 +3292,7 @@ function renderDataRepairStatus(jobs) {
       if (job.path) videoRefreshStates.delete(videoRefreshKey(job.subscription_id, job.path));
       continue;
     }
+    existingVideoSnapshots.delete(job.subscription_id);
     videoFileInfoRequests.clear();
     videoSubtitleRequests.clear();
     if (job.path) {
@@ -3153,7 +3399,10 @@ async function saveSubscription(event) {
     } else {
       subscriptions[index] = { ...saved, video_count: previous.download_dir === saved.download_dir ? previous.video_count : 0 };
     }
-    if (id && id === selectedSubscriptionId && previous?.download_dir !== saved.download_dir) existingForId = "";
+    if (id && previous?.download_dir !== saved.download_dir) {
+      existingVideoSnapshots.delete(id);
+      if (id === selectedSubscriptionId) existingForId = "";
+    }
     dialog.close();
     renderSubscriptions();
     if (activeView === "actresses") renderActresses();
@@ -3176,6 +3425,7 @@ async function removeSubscription(item) {
   try {
     await api(`/api/subscriptions/${encodeURIComponent(item.id)}`, { method: "DELETE" });
     subscriptionRevision++;
+    existingVideoSnapshots.delete(item.id);
     subscriptions = subscriptions.filter((entry) => entry.id !== item.id);
     if (selectedSubscriptionId === item.id) {
       selectedSubscriptionId = "";
@@ -3250,6 +3500,8 @@ function renderPosterWatermarkPreview() {
 async function loadSettings() {
   const settings = await api("/api/settings");
   const client = settings.downloader;
+  const startupPage = Object.hasOwn(startupViews, settings.startup_page) ? settings.startup_page : "dashboard";
+  $("#startup-page").value = startupPage;
   $("#mteam-state").textContent = settings.mteam_token_configured ? "令牌已保存" : "未配置";
   $("#mteam-state").dataset.state = settings.mteam_token_configured ? "ok" : "";
   $("#client-type").value = client.type;
@@ -3279,7 +3531,8 @@ async function loadSettings() {
   renderUncensoredKeywordTags();
   $("#poll-interval").value = settings.poll_interval_minutes;
   $("#mteam-request-interval").value = settings.mteam_request_interval_seconds;
-  renderPage();
+  if (!activeView) openWorkspaceView(startupViews[startupPage]);
+  else renderPage();
 }
 
 function mapDownloaderPath(path) {
@@ -3369,6 +3622,7 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     clear_azure_key: clearAzureKey,
     debug_mode: $("#debug-mode").checked,
     log_retention_days: Number($("#log-retention-days").value),
+    startup_page: $("#startup-page").value,
     clear_mteam_token: clearToken
   };
   if ($("#mteam-token").value) payload.mteam_token = $("#mteam-token").value;
@@ -3379,6 +3633,7 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     $("#mteam-state").textContent = settings.mteam_token_configured ? "令牌已保存" : "未配置";
     $("#mteam-state").dataset.state = settings.mteam_token_configured ? "ok" : "";
     $("#downloader-state").textContent = settings.downloader.url ? "已配置" : "未配置";
+    $("#startup-page").value = settings.startup_page || "dashboard";
     $("#client-password").value = "";
     pathMappings = (settings.downloader.path_mappings || []).map((mapping) => ({ local: mapping.local, remote: mapping.remote }));
     $("#local-multi-disk-wash").checked = Boolean(settings.local_multi_disk_wash);
@@ -3480,11 +3735,7 @@ $("#mobile-subscription-options").addEventListener("click", (event) => {
   const subscriptionId = option.dataset.subscriptionId || "";
   mobileSubscriptionDialog.close();
   if (subscriptionId) showSubscription(subscriptionId);
-  else {
-    selectedSubscriptionId = "";
-    activeView = "all";
-    renderSubscriptions();
-  }
+  else openWorkspaceView("all");
 });
 $("#mobile-subscription-edit").addEventListener("click", () => {
   const selected = subscriptions.find((item) => item.id === selectedSubscriptionId);
@@ -3493,17 +3744,46 @@ $("#mobile-subscription-edit").addEventListener("click", () => {
 $("#mobile-subscription-check").addEventListener("click", () => {
   if (selectedSubscriptionId) runScan(selectedSubscriptionId);
 });
+function openWorkspaceView(view) {
+  activeView = view;
+  if (view === "all" || view === "local_videos") selectedSubscriptionId = "";
+  renderSubscriptions();
+  if (view === "actresses") {
+    if (actressPagesLoaded <= 1) void loadActresses();
+    void loadActressNames();
+  } else if (view === "all") {
+    void refreshDownloadActivity();
+    void refreshRecentVideos();
+  }
+}
 for (const button of document.querySelectorAll(".nav-item")) {
-  button.addEventListener("click", () => {
-    activeView = button.dataset.view;
-    if (activeView === "all") selectedSubscriptionId = "";
-    renderSubscriptions();
-    if (activeView === "actresses") {
-      if (actressPagesLoaded <= 1) void loadActresses();
-      void loadActressNames();
-    }
+  button.addEventListener("click", () => openWorkspaceView(button.dataset.view));
+}
+for (const kind of ["filter", "sort"]) {
+  const modal = $(`#library-${kind}-dialog`);
+  const form = $(`#library-${kind}-form`);
+  $(`#library-${kind}`).addEventListener("click", () => {
+    for (const field of form.elements) if (field.name) field.value = libraryQuery[field.name];
+    modal.showModal();
+  });
+  modal.querySelector(".library-dialog-close").addEventListener("click", () => modal.close());
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) modal.close();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const changes = [...new FormData(form)].map(([key, value]) => [key, value.trim()]);
+    modal.close();
+    if (changes.every(([key, value]) => libraryQuery[key] === value)) return;
+    Object.assign(libraryQuery, Object.fromEntries(changes));
+    renderLibraryControls();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    void loadLibraryPage();
   });
 }
+$("#library-retry").addEventListener("click", () => void loadLibraryPage({ append: Boolean(libraryCursor) }));
+window.addEventListener("scroll", scheduleLibraryPrefetch, { passive: true });
+window.addEventListener("resize", scheduleLibraryPrefetch);
 $("#add-actress").addEventListener("click", (event) => {
   const form = $("#actress-add-form");
   form.hidden = !form.hidden;
@@ -3568,12 +3848,31 @@ $("#existing-toggle").addEventListener("click", (event) => {
   const button = event.currentTarget;
   const expanded = button.getAttribute("aria-expanded") !== "true";
   button.setAttribute("aria-expanded", String(expanded));
-  button.textContent = expanded ? "收起列表" : "展开列表";
+  const label = expanded ? "收起列表" : "展开列表";
+  button.setAttribute("aria-label", label);
+  button.title = label;
   $("#existing-content").hidden = !expanded;
   scheduleLogViewportFill();
 });
+$("#existing-view-mode").addEventListener("click", () => {
+  setExistingVideoViewMode(existingVideoViewMode === "list" ? "covers" : "list");
+});
+$("#existing-fullscreen").addEventListener("click", () => {
+  setExistingFullscreen(!$("#subscription-view .existing-section").classList.contains("is-fullscreen"));
+});
 const existingKeywordInput = $("#existing-keyword");
 const existingKeywordClear = $("#clear-existing-keyword");
+function positionExistingFilters() {
+  const filters = $("#existing-filters");
+  const container = mobileLayout.matches ? $("#existing-content") : $(".existing-header-controls");
+  if (filters.parentElement === container) return;
+  const focused = document.activeElement;
+  const restoreFocus = filters.contains(focused);
+  container.prepend(filters);
+  if (restoreFocus) focused.focus({ preventScroll: true });
+}
+positionExistingFilters();
+mobileLayout.addEventListener("change", positionExistingFilters);
 function updateExistingKeyword() {
   existingKeywordClear.hidden = !existingKeywordInput.value;
   renderExistingVideos();
@@ -3639,6 +3938,7 @@ $("#log-fullscreen").addEventListener("click", () => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     hideCoverHoverPreview();
+    if ($("#subscription-view .existing-section").classList.contains("is-fullscreen")) setExistingFullscreen(false);
     if ($("#log-section").classList.contains("is-fullscreen")) setLogFullscreen(false);
   }
 });
@@ -3678,6 +3978,7 @@ $("#toggle-token").addEventListener("click", (event) => {
 
 useSystemBrowser($("#app-update-link"));
 useSystemBrowser($("#settings-github-link"));
+useSystemBrowser($("#settings-mteam-link"));
 appVersionButton.addEventListener("click", () => {
   showAppUpdatePanel(true);
   void checkAppUpdate({ force: true });
@@ -3692,11 +3993,15 @@ document.addEventListener("keydown", (event) => {
   if (appUpdatePanel.contains(event.target) || appVersionButton.contains(event.target)) appVersionButton.focus();
   showAppUpdatePanel(false);
 });
-void checkAppUpdate();
-window.setInterval(checkAppUpdate, 15 * 60 * 1000);
-loadSettings().catch((error) => toast(error.message, true));
-refresh();
-window.setInterval(refresh, 5000);
+void loadSettings().catch((error) => {
+  if (!activeView) openWorkspaceView("all");
+  toast(error.message, true);
+}).finally(() => {
+  void refresh();
+  window.setInterval(refresh, 5000);
+  void checkAppUpdate();
+  window.setInterval(checkAppUpdate, 15 * 60 * 1000);
+});
 window.setInterval(() => {
   const expired = new Set();
   for (const [key, state] of videoRefreshStates) {
