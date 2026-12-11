@@ -1037,6 +1037,31 @@ class CoverLibraryTests(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual((video.parent / "fanart.png").read_bytes(), PNG)
 
+    def test_repair_replaces_unreadable_indexed_poster_and_endpoint_explains_failure(self):
+        rows, video = self.index("a", "ABC-123", "10001", [1, 2, 1], "https://example.com/cover")
+        with patch.object(cover_images, "fetch_image", return_value=ImageResponse((".png", PNG))), \
+             patch.object(cover_images, "crop_poster", return_value=PNG):
+            self.sync("a", rows)
+
+        poster = video.parent / "poster.png"
+        poster.write_bytes(b"corrupt image")
+        endpoint = "/api/subscriptions/a/videos/ABC-123/poster-image"
+        env = {"PATH_INFO": endpoint, "REQUEST_METHOD": "GET", "QUERY_STRING": "v=123"}
+        with patch.dict(os.environ, env), patch.object(app, "emit_json") as emit_json:
+            app.handle_request()
+        emit_json.assert_called_once_with("404 Not Found", {
+            "error": "暂无本地海报。", "reason": "封面图片格式无效。",
+        })
+
+        with patch.object(cover_images, "fetch_image", side_effect=cover_images.ImageHTTPError(403)), \
+             patch.object(cover_images, "crop_poster", return_value=PNG) as crop:
+            app.sync_subscription_covers(self.subscriptions[0], rows, self.records, {}, refresh=True)
+            app.sync_subscription_covers(self.subscriptions[0], rows, self.records, {}, refresh=True)
+        crop.assert_called_once()
+        with patch.dict(os.environ, env), patch.object(app, "emit") as emit:
+            app.handle_request()
+        emit.assert_called_once_with("200 OK", "image/png", PNG, cache_control="private, max-age=31536000, immutable")
+
     @unittest.skipUnless(find_spec("PIL"), "Pillow required to inspect poster pixels")
     def test_missing_poster_is_regenerated_even_if_cover_refresh_fails(self):
         from PIL import Image

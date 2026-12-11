@@ -107,6 +107,13 @@ VIDEO_EXTENSIONS = {".3gp", ".avi", ".divx", ".flv", ".m2ts", ".m4v", ".mkv", ".
 SUBTITLE_EXTENSIONS = {".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"}
 DEFAULT_SETTINGS = {"mteam_token": "", "downloader": {"type": "qbittorrent", "url": "", "username": "", "password": "", "path_mappings": []}, "poll_interval_minutes": 60, "mteam_request_interval_seconds": 5, "auto_scan": True, "freeleech_only": False, "block_vr_videos": False, "repair_use_api_cache": True, "uncensored_keywords": ["LTX"], "local_multi_disk_wash": False, "cleanup_orphan_sidecars": False, "poster_language_watermark": True, "poster_resolution_watermark": True, "poster_year_watermark": True, "poster_language_watermark_position": "top_left", "poster_resolution_watermark_position": "top_left", "poster_year_watermark_position": "top_left", "poster_watermark_position": "top_left", "log_retention_days": 15, "debug_mode": False, "startup_page": "dashboard"}
 STARTUP_PAGES = ("dashboard", "actresses", "local_videos")
+SCAN_SCHEDULE_DEFAULTS = {"scan_schedule": "interval", "scan_time": "03:00", "scan_weekday": 0}
+SCAN_SCHEDULES = ("interval", "daily", "weekly")
+SCAN_TIME_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+FIXED_SCAN_TRIGGERS = {"daily": "scheduled_daily", "weekly": "scheduled_weekly"}
+SCHEDULED_SCAN_LABELS = {
+    "scheduled": "定时检查", "scheduled_daily": "每天定点检查", "scheduled_weekly": "每周定点检查",
+}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,10})[- _.\u2010-\u2015]+(\d{2,8})(?!\d)", re.IGNORECASE)
 FC2_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(FC2)[- _.\u2010-\u2015]?(PPV)[- _.\u2010-\u2015]+(\d{3,8})(?!\d)", re.IGNORECASE)
 EPISODE_CODE_RE = re.compile(r"S\d{1,2}E\d{1,3}-\d{3,4}", re.IGNORECASE)
@@ -1485,7 +1492,7 @@ def log_http_error_json(service, endpoint, error, started, *, secrets=(), reques
 
 
 def log_poll_separator(phase, trigger, subscription_id=""):
-    trigger_name = {"manual": "手动检查", "scheduled": "定时检查"}.get(trigger, str(trigger))
+    trigger_name = "手动检查" if trigger == "manual" else SCHEDULED_SCAN_LABELS.get(trigger, str(trigger))
     performer = ""
     if subscription_id:
         try:
@@ -1785,6 +1792,19 @@ def get_app_update(*, force=False):
         return result
 
 
+def valid_scan_schedule(settings):
+    mode, scan_time, weekday = (settings[key] for key in SCAN_SCHEDULE_DEFAULTS)
+    return (mode in SCAN_SCHEDULES and isinstance(scan_time, str) and SCAN_TIME_RE.fullmatch(scan_time)
+            and type(weekday) is int and 0 <= weekday <= 6)
+
+
+def active_fixed_schedule(settings):
+    mode = settings["scan_schedule"]
+    if not settings["auto_scan"] or mode == "interval":
+        return None
+    return mode, settings["scan_time"], settings["scan_weekday"] if mode == "weekly" else None
+
+
 def get_settings():
     settings = read_json(SETTINGS_FILE, {})
     downloader = {**DEFAULT_SETTINGS["downloader"], **settings.get("downloader", {})}
@@ -1801,8 +1821,11 @@ def get_settings():
     settings.pop("cover_dir", None)
     if settings.get("startup_page") not in STARTUP_PAGES:
         settings["startup_page"] = DEFAULT_SETTINGS["startup_page"]
-    return {**DEFAULT_SETTINGS, "azure_key": "", "azure_region": "",
-            **settings, "downloader": downloader}
+    result = {**DEFAULT_SETTINGS, **SCAN_SCHEDULE_DEFAULTS, "azure_key": "", "azure_region": "",
+              **settings, "downloader": downloader}
+    if not valid_scan_schedule(result):
+        result.update(SCAN_SCHEDULE_DEFAULTS)
+    return result
 
 
 def normalize_path_mappings(value):
@@ -1865,6 +1888,9 @@ def normalize_uncensored_keywords(value):
 
 def save_settings(payload):
     settings = get_settings()
+    scan_schedule = {key: payload.get(key, settings[key]) for key in SCAN_SCHEDULE_DEFAULTS}
+    if not valid_scan_schedule(scan_schedule):
+        raise AppError("自动检查计划无效，请选择检查方式、24 小时时间和星期。")
     startup_page = payload.get("startup_page", settings["startup_page"])
     if startup_page not in STARTUP_PAGES:
         raise AppError("默认启动页无效。")
@@ -1920,6 +1946,7 @@ def save_settings(payload):
         "poll_interval_minutes": interval,
         "mteam_request_interval_seconds": request_interval,
         "auto_scan": bool(payload.get("auto_scan", settings["auto_scan"])),
+        **scan_schedule,
         "freeleech_only": bool(payload.get("freeleech_only", settings.get("freeleech_only", False))),
         "block_vr_videos": bool(payload.get("block_vr_videos", settings["block_vr_videos"])),
         "repair_use_api_cache": bool(payload.get("repair_use_api_cache", settings["repair_use_api_cache"])),
@@ -1965,7 +1992,13 @@ def save_settings(payload):
     # Preserve the former export directory so orphan cleanup leaves existing copies alone.
     if settings.get("subtitle_collection_dir"):
         result["subtitle_collection_dir"] = settings["subtitle_collection_dir"]
-    write_json(SETTINGS_FILE, result)
+    with file_lock():
+        current = get_settings()
+        result["fixed_schedule_since"] = (
+            time.time() if active_fixed_schedule(current) != active_fixed_schedule(result)
+            else current.get("fixed_schedule_since", 0)
+        )
+        write_json(SETTINGS_FILE, result)
     prune_activity_logs(force=True)
     return public_settings(result)
 
@@ -1982,6 +2015,7 @@ def public_settings(settings=None):
         "poll_interval_minutes": settings.get("poll_interval_minutes", 60),
         "mteam_request_interval_seconds": settings.get("mteam_request_interval_seconds", MTEAM_MIN_REQUEST_INTERVAL),
         "auto_scan": settings.get("auto_scan", True),
+        **{key: settings.get(key, default) for key, default in SCAN_SCHEDULE_DEFAULTS.items()},
         "freeleech_only": settings.get("freeleech_only", False),
         "block_vr_videos": settings.get("block_vr_videos", DEFAULT_SETTINGS["block_vr_videos"]),
         "repair_use_api_cache": settings.get("repair_use_api_cache", DEFAULT_SETTINGS["repair_use_api_cache"]),
@@ -4366,15 +4400,23 @@ def get_status():
         settings = get_settings()
         status["auto_scan"] = bool(settings.get("auto_scan", True))
         status["poll_interval_minutes"] = int(settings.get("poll_interval_minutes", 60))
+        status["scan_schedule"] = settings["scan_schedule"]
+        status["next_scan_at"] = 0
         if status["auto_scan"]:
-            last_run = scheduler_last_run()
-            if last_run:
-                status["next_scan_at"] = last_run + status["poll_interval_minutes"] * 60
+            if active_fixed_schedule(settings):
+                schedule = read_scan_schedule_state()
+                if DISABLED_FILE.exists():
+                    schedule.pop("scheduler_started_at", None)
+                now = time.time()
+                due = due_fixed_scan_slot(settings, schedule, now)
+                next_scan = due or fixed_scan_slot(settings, max(now, schedule.get("last_fixed_slot_at", 0)), forward=True)
+                status.update(next_scan_at=next_scan, fixed_scan_pending=bool(due),
+                              next_scan_local=datetime.datetime.fromtimestamp(next_scan).strftime("%m/%d %H:%M"))
             else:
-                status["next_scan_at"] = 0
-        else:
-            status["next_scan_at"] = 0
-    except (AppError, TypeError, ValueError):
+                last_run = scheduler_last_run()
+                if last_run:
+                    status["next_scan_at"] = last_run + status["poll_interval_minutes"] * 60
+    except (AppError, TypeError, ValueError, OverflowError, OSError):
         status["auto_scan"] = True
         status["next_scan_at"] = 0
     return status
@@ -4490,7 +4532,6 @@ def get_recent_videos():
         return []
     connection = connect_video_database()
     try:
-        directories_by_video = {}
         candidates = connection.execute(
             """SELECT f.subscription_id, f.code, f.path, f.size, f.mtime_ns, v.rank_title
                FROM local_video_files AS f
@@ -4503,56 +4544,31 @@ def get_recent_videos():
             subscription = subscriptions.get(subscription_id)
             if not subscription:
                 continue
-            path = Path(file_path)
-            if indexed_video_path(path, size, mtime_ns) is None:
+            path = indexed_video_path(file_path, size, mtime_ns)
+            if path is None:
                 continue
-            cache_key = (subscription_id, code)
-            if cache_key not in directories_by_video:
-                directories_by_video[cache_key] = local_media_directories(connection, subscription_id, code).get(code, ())
-            poster_url = ""
-            cover_url = ""
-            media_dirs = directories_by_video[cache_key]
-            for directory, (cover, dmm_code, poster_filename) in local_cover_records(connection, media_dirs, code):
-                poster_path = local_poster_path(directory, code, poster_filename)
-                stamp = cover_file_stat(poster_path)
-                if stamp:
-                    poster_url = (
-                        f"/api/subscriptions/{urllib.parse.quote(subscription_id, safe='')}"
-                        f"/videos/{urllib.parse.quote(code, safe='')}/poster-image?v={stamp.st_mtime_ns}"
-                    )
-                cover_path = local_fanart_path(directory, code, cover)
-                stamp = cover_file_stat(cover_path)
-                if stamp:
-                    cover_url = (
-                        f"/api/subscriptions/{urllib.parse.quote(subscription_id, safe='')}"
-                        f"/videos/{urllib.parse.quote(code, safe='')}/cover-image?v={stamp.st_mtime_ns}"
-                    )
-                if poster_url and cover_url:
-                    break
             title = str(rank_title or "")
-            for directory, (cover, dmm_code, poster_filename) in local_cover_records(connection, media_dirs, code):
-                if not dmm_code:
-                    continue
-                catalog = connection.execute(
-                    "SELECT title, title_zh FROM dmm_screenshot_catalog WHERE dmm_code=?", (dmm_code,),
-                ).fetchone()
-                if catalog:
-                    title = str(catalog[1] or catalog[0] or title)
-                break
-            if not poster_url:
-                preview = next(iter_local_screenshot_addresses(connection, media_dirs, subscription_id, code), None)
-                if preview:
-                    poster_url = preview["url"]
-            result.append({
+            catalog = connection.execute(
+                """SELECT catalog.title, catalog.title_zh
+                   FROM local_video_covers AS artwork
+                   JOIN dmm_screenshot_catalog AS catalog USING (dmm_code)
+                   WHERE artwork.directory=? AND artwork.code=?""",
+                (str(path.parent), code),
+            ).fetchone()
+            if catalog:
+                title = str(catalog[1] or catalog[0] or title)
+            item = {
                 "subscription_id": subscription_id,
                 "subscription": subscription.get("performer", "其他"),
                 "code": code,
                 "title": title,
-                "poster_image": poster_url,
-                "cover_image": cover_url,
-                "video_path": str(path),
+                "poster_image": "",
+                "cover_image": "",
+                "video_path": file_path,
                 "mtime_ns": int(mtime_ns),
-            })
+            }
+            attach_version_artwork(connection, item, path)
+            result.append(item)
             if len(result) >= 12:
                 break
         return result
@@ -4575,15 +4591,7 @@ def get_local_video_page(**filters):
                     "resolution": {2: "4k", 1: "1080p"}.get(resolution, "other")}
             video = indexed_video_path(path, size, mtime_ns)
             if video is not None:
-                prefix = f"/api/subscriptions/{urllib.parse.quote(owner, safe='')}/videos/{urllib.parse.quote(code, safe='')}"
-                file_query = urllib.parse.urlencode({"file": path})
-                for number, (kind, source, stamp, position) in enumerate(library_card_artwork(connection, video.parent, code)):
-                    if number == 0:
-                        attach_library_thumbnail(item, kind, source, stamp)
-                    if kind == "screenshot":
-                        item["screenshot_thumbnail"] = f"{prefix}/screenshots/{position}?v={stamp.st_mtime_ns}&{file_query}"
-                    else:
-                        item[f"{kind}_image"] = f"{prefix}/{kind}-image?v={stamp.st_mtime_ns}&{file_query}"
+                attach_version_artwork(connection, item, video)
             else:
                 item["video_path"] = ""
             videos.append(item)
@@ -4870,6 +4878,20 @@ def library_card_artwork(connection, directory, code):
         yield "screenshot", source, stamp, position
 
 
+def attach_version_artwork(connection, row, video):
+    owner = urllib.parse.quote(row["subscription_id"], safe="")
+    code = row["code"]
+    prefix = f"/api/subscriptions/{owner}/videos/{urllib.parse.quote(code, safe='')}"
+    file_query = urllib.parse.urlencode({"file": row["video_path"]})
+    for number, (kind, source, stamp, position) in enumerate(library_card_artwork(connection, video.parent, code)):
+        if number == 0:
+            attach_library_thumbnail(row, kind, source, stamp)
+        if kind == "screenshot":
+            row["screenshot_thumbnail"] = f"{prefix}/screenshots/{position}?v={stamp.st_mtime_ns}&{file_query}"
+        else:
+            row[f"{kind}_image"] = f"{prefix}/{kind}-image?v={stamp.st_mtime_ns}&{file_query}"
+
+
 def library_thumbnail_path(source, stamp):
     logical_key = hashlib.sha256(os.fsencode(source)).hexdigest()[:32]
     signature = (LIBRARY_THUMBNAIL_RECIPE, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_ino)
@@ -5001,20 +5023,36 @@ def attach_local_cover_addresses(subscription_id, rows):
         connection.close()
 
 
-def get_local_cover_image(subscription_id, code, *, poster=False, video_path=""):
+def get_local_cover_image(subscription_id, code, *, poster=False, video_path="", failures=None):
     connection = connect_video_database()
     try:
         directories = local_media_directories(connection, subscription_id, code, video_path=video_path).get(code, ())
+        if not directories and failures is not None:
+            failures.append("对应的视频文件未找到，或文件大小、修改时间与索引不一致。")
         for directory, (cover, _dmm_code, poster_filename) in local_cover_records(connection, directories, code):
             path = local_poster_path(directory, code, poster_filename) if poster else local_fanart_path(directory, code, cover)
-            if path is not None:
-                try:
-                    return cover_images.IMAGE_TYPES[path.suffix], cover_images.read_file(path)
-                except (OSError, ValueError):
-                    continue
+            if path is None:
+                if failures is not None and (poster_filename if poster else cover):
+                    failures.append("图片索引中的文件名不受支持。")
+                continue
+            try:
+                return cover_images.IMAGE_TYPES[path.suffix], cover_images.read_file(path)
+            except (OSError, ValueError) as error:
+                if failures is not None:
+                    failures.append(artwork_read_failure_reason(error))
     finally:
         connection.close()
     return None
+
+
+def artwork_read_failure_reason(error):
+    if isinstance(error, FileNotFoundError):
+        return "已登记的图片文件不存在。"
+    if isinstance(error, PermissionError):
+        return "应用没有权限读取图片文件。"
+    if isinstance(error, ValueError):
+        return str(error)
+    return f"读取图片文件时发生系统错误（{error.errno}）。" if error.errno else "读取图片文件时发生系统错误。"
 
 
 def get_subscription_cover_download(subscription_id, code, file_path):
@@ -5415,7 +5453,7 @@ def poster_generation_version(language_watermark=True, resolution_watermark=True
 
 
 def sync_local_poster(connection, directory, code, stem, cover, *, labels=(), poster_version=None,
-                      watermark_position="top_left", timings=None):
+                      watermark_position="top_left", validate_existing=False, timings=None):
     stamp = cover_file_stat(cover)
     if stamp is None:
         return None
@@ -5428,7 +5466,8 @@ def sync_local_poster(connection, directory, code, stem, cover, *, labels=(), po
     path = directory / (stem + cover.suffix)
     if (old_path == path and stamp.st_mtime_ns == cover_mtime
             and crop_version == poster_version and cover_file_stat(path)):
-        return path
+        if not validate_existing or read_existing_artwork(path, None) is not None:
+            return path
     with artwork_step(timings, "海报裁切"):
         poster = cover_images.crop_poster(
             cover_images.read_file(cover), cover.suffix, labels=labels, position=watermark_position,
@@ -6304,6 +6343,7 @@ def sync_subscription_covers(subscription, rows, all_records, settings, *, refre
                                     "resolution": settings.get("poster_resolution_watermark_position", "top_left"),
                                     "year": settings.get("poster_year_watermark_position", "top_left"),
                                 },
+                                validate_existing=refresh,
                                 timings=timings,
                             )
                             if poster:
@@ -10464,9 +10504,7 @@ def _run_poll_once_impl(status):
 
 def run_poll(trigger, subscription_id="", refresh_existing_info=False, *, resume=None):
     if not SCHEDULE_FILE.exists():
-        legacy = scheduler_last_run()
-        write_json(SCHEDULE_FILE, {"last_run_at": datetime.datetime.fromtimestamp(
-            legacy, datetime.timezone.utc).isoformat(timespec="seconds") if legacy else ""})
+        write_json(SCHEDULE_FILE, initial_scan_schedule_state())
     try:
         previous = read_json(STATUS_FILE, {})
         error_message = ""
@@ -10608,12 +10646,16 @@ def recover_interrupted_mteam_id_backfills():
         write_json(REQUEST_FILE, requests)
 
 
-def scheduler_last_run():
+def read_scan_schedule_state():
     try:
-        scheduled = read_json(SCHEDULE_FILE, {})
+        return read_json(SCHEDULE_FILE, {})
     except AppError as error:
         log_event(str(error), level="error", event="state_error")
-        scheduled = {}
+        return {}
+
+
+def scheduler_last_run():
+    scheduled = read_scan_schedule_state()
     value = scheduled.get("last_run_at")
     if value:
         try:
@@ -10638,11 +10680,67 @@ def scheduler_last_run():
         return 0.0
 
 
+def initial_scan_schedule_state():
+    legacy = scheduler_last_run()
+    return {"last_run_at": datetime.datetime.fromtimestamp(
+        legacy, datetime.timezone.utc).isoformat(timespec="seconds") if legacy else ""}
+
+
 def record_scheduled_run(trigger, timestamp=None):
-    if trigger != "scheduled":
+    if trigger not in SCHEDULED_SCAN_LABELS:
         return False
-    write_json(SCHEDULE_FILE, {"last_run_at": timestamp or now_iso()})
+    state = read_scan_schedule_state()
+    state["last_run_at"] = timestamp or now_iso()
+    write_json(SCHEDULE_FILE, state)
     return True
+
+
+def fixed_scan_slot(settings, reference, *, forward):
+    """Find a calendar occurrence in NAS local time, choosing the first occurrence during a repeated hour."""
+    local = datetime.datetime.fromtimestamp(reference)
+    day = local.date()
+    days_between = 1
+    if settings["scan_schedule"] == "weekly":
+        day -= datetime.timedelta(days=(day.weekday() - settings["scan_weekday"]) % 7)
+        days_between = 7
+    step = datetime.timedelta(days=days_between if forward else -days_between)
+    hour, minute = map(int, settings["scan_time"].split(":"))
+    while True:
+        wall_time = datetime.datetime.combine(day, datetime.time(hour, minute))
+        # Round trips exclude local times skipped by a clock change. Both folds can be
+        # valid when the clock goes back; treat them as one occurrence.
+        stamps = (wall_time.replace(fold=fold).timestamp() for fold in (0, 1))
+        slot = min((stamp for stamp in stamps if datetime.datetime.fromtimestamp(stamp) == wall_time), default=None)
+        if slot is not None and (slot > reference if forward else slot <= reference):
+            return slot
+        day += step
+
+
+def due_fixed_scan_slot(settings, state, now):
+    started = state.get("scheduler_started_at", 0)
+    if not started or not active_fixed_schedule(settings):
+        return None
+    slot = fixed_scan_slot(settings, now, forward=False)
+    if (slot >= started and slot > settings.get("fixed_schedule_since", 0)
+            and slot > state.get("last_fixed_slot_at", 0)):
+        return slot
+    return None
+
+
+def claim_fixed_scan(settings):
+    if not due_fixed_scan_slot(settings, read_scan_schedule_state(), time.time()):
+        return ""
+    with file_lock():
+        if STOP_SCHEDULER or DISABLED_FILE.exists() or read_scan_requests():
+            return ""
+        settings = get_settings()
+        state = read_scan_schedule_state()
+        slot = due_fixed_scan_slot(settings, state, time.time())
+        if slot is None:
+            return ""
+        state["last_fixed_slot_at"] = slot
+        write_json(SCHEDULE_FILE, state)
+        return FIXED_SCAN_TRIGGERS[settings["scan_schedule"]]
 
 
 def recover_interrupted_poll():
@@ -10691,6 +10789,7 @@ def run_due_cover_index_cleanup():
 
 def scheduler_loop():
     global STOP_SCHEDULER
+    started_at = time.time()
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     (DATA_ROOT / "scheduler.pid").write_text(str(os.getpid()), encoding="ascii")
     log_event("后台调度器已启动。", event="scheduler_started")
@@ -10699,6 +10798,12 @@ def scheduler_loop():
     recover_interrupted_poll()
     recover_interrupted_mteam_id_backfills()
     recover_data_repairs()
+    with file_lock():
+        schedule = read_scan_schedule_state()
+        if "last_run_at" not in schedule:
+            schedule.update(initial_scan_schedule_state())
+        schedule["scheduler_started_at"] = started_at
+        write_json(SCHEDULE_FILE, schedule)
     last_run = scheduler_last_run()
     next_cleanup_check = 0.0
     next_library_backfill = 0.0
@@ -10712,8 +10817,12 @@ def scheduler_loop():
             unfinished = status if status.get("run_id") and status.get("state") in ("running", "waiting_retry") else None
             request = {} if retry_pending or unfinished else pop_scan_request()
             settings = get_settings()
-            due = settings.get("auto_scan", True) and time.time() - last_run >= settings.get("poll_interval_minutes", 60) * 60
-            if retry_pending or unfinished or request or due:
+            due = (settings["auto_scan"] and settings["scan_schedule"] == "interval"
+                   and time.time() - last_run >= settings["poll_interval_minutes"] * 60)
+            fixed_trigger = ""
+            if not (retry_pending or unfinished or request) and active_fixed_schedule(settings):
+                fixed_trigger = claim_fixed_scan(settings)
+            if retry_pending or unfinished or request or due or fixed_trigger:
                 thumbnail_after = 0
                 next_thumbnail_batch = 0.0
             if retry_pending and cooldown.get("repair_job_id"):
@@ -10726,10 +10835,10 @@ def scheduler_loop():
                 run_data_repair_request(request)
             elif request and request.get("action") == "mteam_id_backfill":
                 run_mteam_id_backfill_request(request)
-            elif request or due:
-                run_trigger = request.get("trigger", "scheduled")
+            elif request or due or fixed_trigger:
+                run_trigger = request.get("trigger", fixed_trigger or "scheduled")
                 run_poll(run_trigger, request.get("subscription_id", ""), request.get("refresh_existing_info", False))
-                if run_trigger == "scheduled":
+                if run_trigger in SCHEDULED_SCAN_LABELS:
                     last_run = scheduler_last_run()
             elif time.monotonic() >= next_cleanup_check:
                 next_cleanup_check = time.monotonic() + 60
@@ -10909,9 +11018,14 @@ def handle_request():
         elif method == "GET" and (artwork := re.fullmatch(r"/api/subscriptions/([^/]+)/videos/([^/]+)/(cover|poster)-image", path)):
             subscription_id, code, image_type = artwork.groups()
             query = urllib.parse.parse_qs(os.environ.get("QUERY_STRING", ""))
-            image = get_local_cover_image(subscription_id, code, poster=image_type == "poster", video_path=query.get("file", [""])[0])
+            failures = []
+            image = get_local_cover_image(subscription_id, code, poster=image_type == "poster",
+                                          video_path=query.get("file", [""])[0], failures=failures)
             if image is None:
-                emit_json("404 Not Found", {"error": "暂无本地海报。" if image_type == "poster" else "暂无本地封面。"})
+                emit_json("404 Not Found", {
+                    "error": "暂无本地海报。" if image_type == "poster" else "暂无本地封面。",
+                    "reason": failures[0] if failures else "本地目录尚未登记对应的图片。",
+                })
             elif query.get("download") == ["1"]:
                 mime_type, data = image
                 extension = next(ext for ext, mime in cover_images.IMAGE_TYPES.items() if mime == mime_type)

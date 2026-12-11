@@ -58,7 +58,7 @@
     <div class="workspace">
       <p id="startup-loading" class="muted" role="status">正在打开工作区…</p>
       <section id="dashboard-recent" class="dashboard-recent" aria-labelledby="recent-title" hidden><div class="section-head"><div><p class="eyebrow">本地影片</p><h2 id="recent-title">近期下载</h2></div><span id="recent-count" class="count-label"></span></div><div id="recent-videos" class="recent-videos" aria-live="polite"><p class="recent-empty">正在读取影片…</p></div></section>
-      <section id="dashboard-activity" class="activity-section dashboard-activity" hidden><div class="section-head"><div><p class="eyebrow">下载器任务</p><h2>下载任务</h2></div><span id="activity-count" class="count-label">0 项</span></div><div class="table-wrap"><table><thead><tr><th>女优</th><th>番号</th><th>资源</th><th>状态</th><th>进度</th><th>说明</th></tr></thead><tbody id="activity-body"><tr><td colspan="6" class="empty">暂无下载任务</td></tr></tbody></table></div></section>
+      <section id="dashboard-activity" class="activity-section dashboard-activity" hidden><div class="section-head"><div><p class="eyebrow">下载器任务</p><h2>下载任务</h2></div><span id="activity-count" class="count-label"></span></div><div class="table-wrap"><table><thead><tr><th>女优</th><th>番号</th><th>资源</th><th>状态</th><th>进度</th><th>说明</th></tr></thead><tbody id="activity-body"></tbody></table></div></section>
 
       <section id="actresses-view" class="actresses-section" hidden aria-labelledby="actresses-title">
         <div class="section-head"><div><p class="eyebrow">名称管理</p><h2 id="actresses-title">女优 <span id="actress-count" class="count-label">0 位</span></h2></div><button id="add-actress" class="secondary" type="button" aria-expanded="false" aria-controls="actress-add-form">＋ 添加女优</button></div>
@@ -71,8 +71,8 @@
         <details id="actress-merge-panel" class="actress-merge-panel">
           <summary>归并女优</summary>
           <form id="actress-merge-form" class="actress-merge-form">
-            <label for="actress-merge-source">原名<select id="actress-merge-source" required></select></label>
-            <label for="actress-merge-target">归并到<select id="actress-merge-target"></select></label>
+            <div><label for="actress-merge-source">原名</label><select id="actress-merge-source" required></select></div>
+            <div><label for="actress-merge-target">归并到</label><select id="actress-merge-target"></select></div>
             <button class="secondary" type="submit">保存归并</button>
             <span id="actress-merge-state" class="actress-save-state" role="status"></span>
           </form>
@@ -97,11 +97,16 @@
           <button id="library-filter" class="icon-button library-filter" type="button" aria-haspopup="dialog" aria-controls="library-filter-dialog" aria-label="筛选影片" title="筛选影片">
             <svg class="library-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
           </button>
+          <button id="library-fullscreen" class="icon-button" type="button" aria-pressed="false" aria-label="全屏查看本地影片" title="全屏查看本地影片">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
         </div>
-        <div id="library-grid" class="library-grid"></div>
-        <div class="library-footer">
-          <p id="library-status" class="log-history-status" role="status"></p>
-          <button id="library-retry" class="secondary" type="button" hidden>重试</button>
+        <div id="library-results" class="library-results">
+          <div id="library-grid" class="library-grid"></div>
+          <div class="library-footer">
+            <p id="library-status" class="log-history-status" role="status"></p>
+            <button id="library-retry" class="secondary" type="button" hidden>重试</button>
+          </div>
         </div>
       </section>
 
@@ -188,10 +193,32 @@
       </div>
       <div class="settings-group">
         <div class="settings-group-heading"><h3>订阅设置</h3><p>管理自动检查、下载筛选和 M-Team 请求间隔。</p></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox"><span class="switch"></span><span>定时检查</span></label></div><div class="settings-row-description"><strong>自动检查订阅</strong><span>按设定间隔搜索新影片；新版本完成后会清理旧下载任务及其数据。</span></div><label class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label></div>
+        <div class="settings-row">
+          <div class="settings-control"><label class="toggle"><input id="auto-scan" type="checkbox" aria-controls="scan-schedule-fields"><span class="switch"></span><span>自动检查</span></label></div>
+          <div class="settings-row-description"><strong>自动检查全部订阅</strong><span>定点检查使用飞牛 NAS 的系统时间。</span></div>
+          <div id="scan-schedule-fields" class="scan-schedule-fields" hidden>
+            <div class="scan-schedule-option">
+              <label for="scan-schedule">检查方式</label>
+              <select id="scan-schedule">
+                <option value="interval">按间隔</option><option value="daily">每天定点</option><option value="weekly">每周定点</option>
+              </select>
+            </div>
+            <label id="scan-interval-field" class="interval">间隔<input id="poll-interval" type="number" min="5" max="1440" step="5">分钟</label>
+            <div id="scan-weekday-field" class="scan-schedule-option" hidden>
+              <label for="scan-weekday">星期</label>
+              <select id="scan-weekday">
+                <option value="0">星期一</option><option value="1">星期二</option><option value="2">星期三</option><option value="3">星期四</option><option value="4">星期五</option><option value="5">星期六</option><option value="6">星期日</option>
+              </select>
+            </div>
+            <div id="scan-time-field" class="scan-time-fields" role="group" aria-label="检查时间（24 小时制）" hidden>
+              <div class="scan-time-unit"><select id="scan-hour" aria-label="小时"></select><label for="scan-hour">时</label></div>
+              <div class="scan-time-unit"><select id="scan-minute" aria-label="分钟"></select><label for="scan-minute">分</label></div>
+            </div>
+          </div>
+        </div>
         <div class="settings-row"><div class="settings-control"><label class="interval" for="mteam-request-interval">请求间隔<input id="mteam-request-interval" type="number" min="1" max="60" step="1">秒/次</label></div><div class="settings-row-description"><strong>M-Team API 速度</strong><span>每次请求之间的等待时间；数值越大，请求越慢。默认 5 秒。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label for="uncensored-keyword">无码破解识别关键字</label><div id="uncensored-keyword-tags" class="tag-input"><input id="uncensored-keyword" maxlength="200" autocomplete="off" placeholder="输入关键字，按回车或逗号添加"></div></div><div class="settings-row-description"><strong>用于开启「仅下载无码破解影片」的订阅</strong><span>需同时带有 AI破解 标签。多条用逗号表示“或”；单条内用空格表示“与”，如 Jasna LTX。</span></div></div>
-        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="freeleech-only" type="checkbox"><span class="switch"></span><span>仅在免费期下载和洗版</span></label></div><div class="settings-row-description"><strong>适用于定时检查和立即检查</strong><span>选定的版本免计下载流量时才提交。暂未免费时留到下轮检查。</span></div></div>
+        <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="freeleech-only" type="checkbox"><span class="switch"></span><span>仅在免费期下载和洗版</span></label></div><div class="settings-row-description"><strong>适用于自动检查和立即检查</strong><span>选定的版本免计下载流量时才提交。暂未免费时留到下轮检查。</span></div></div>
         <div class="settings-row"><div class="settings-control"><label class="toggle"><input id="block-vr-videos" type="checkbox"><span class="switch"></span><span>屏蔽VR视频</span></label></div><div class="settings-row-description"><strong>适用于订阅下载和在线洗版</strong><span>开启后跳过番号含 VR 或标题含【VR】的影片。</span></div></div>
       </div>
       <section class="settings-group poster-watermark-settings" aria-labelledby="poster-watermark-title">
@@ -203,41 +230,41 @@
           <div id="poster-watermark-controls">
             <div class="poster-watermark-card">
               <label class="toggle"><input id="poster-language-watermark" type="checkbox" checked><span class="switch"></span><span>语言水印</span></label>
-              <label class="poster-watermark-position" for="poster-language-watermark-position">位置
+              <div class="poster-watermark-position"><label for="poster-language-watermark-position">位置</label>
                 <select id="poster-language-watermark-position" aria-label="语言水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
-              </label>
+              </div>
               <p>按影片版本显示「内嵌中文」或「外挂中文」。</p>
             </div>
             <div class="poster-watermark-card">
               <label class="toggle"><input id="poster-resolution-watermark" type="checkbox" checked><span class="switch"></span><span>分辨率水印</span></label>
-              <label class="poster-watermark-position" for="poster-resolution-watermark-position">位置
+              <div class="poster-watermark-position"><label for="poster-resolution-watermark-position">位置</label>
                 <select id="poster-resolution-watermark-position" aria-label="分辨率水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
-              </label>
+              </div>
               <p>显示影片的 4K 或 1080P 分辨率。</p>
             </div>
             <div class="poster-watermark-card">
               <label class="toggle"><input id="poster-year-watermark" type="checkbox" checked><span class="switch"></span><span>年份水印</span></label>
-              <label class="poster-watermark-position" for="poster-year-watermark-position">位置
+              <div class="poster-watermark-position"><label for="poster-year-watermark-position">位置</label>
                 <select id="poster-year-watermark-position" aria-label="年份水印位置"><option value="top_left">左上角</option><option value="top_right">右上角</option><option value="bottom_left">左下角</option><option value="bottom_right">右下角</option></select>
-              </label>
+              </div>
               <p>显示影片发行年份，无发行日期时隐藏。</p>
             </div>
           </div>
           <figure class="poster-watermark-preview">
             <figcaption><strong>实时预览</strong><span>示例仅用于预览</span></figcaption>
             <div id="poster-preview-examples" class="poster-preview-examples">
-              <label>示例语言
+              <div class="poster-preview-example"><label for="poster-preview-language">示例语言</label>
                 <select id="poster-preview-language">
                   <option value="external">外挂中文</option>
                   <option value="embedded">内嵌中文</option>
                 </select>
-              </label>
-              <label>示例分辨率
+              </div>
+              <div class="poster-preview-example"><label for="poster-preview-resolution">示例分辨率</label>
                 <select id="poster-preview-resolution">
                   <option value="4k">4K</option>
                   <option value="1080p">1080P</option>
                 </select>
-              </label>
+              </div>
             </div>
             <div class="poster-watermark-preview-image">
               <img class="poster-preview-cover" src="poster-labels/preview-poster.png" alt="海报水印预览" width="379" height="538" loading="lazy">
@@ -332,6 +359,14 @@
       <button id="mobile-subscription-dialog-close" class="icon-button" type="button" aria-label="关闭订阅列表">×</button>
     </div>
     <div id="mobile-subscription-options" class="mobile-subscription-options" role="listbox" aria-label="女优订阅列表"></div>
+  </dialog>
+
+  <dialog id="mobile-select-dialog" class="mobile-subscription-dialog" aria-labelledby="mobile-select-title">
+    <div class="mobile-subscription-dialog-head">
+      <h2 id="mobile-select-title">选择选项</h2>
+      <button id="mobile-select-close" class="icon-button" type="button" aria-label="关闭选项">×</button>
+    </div>
+    <div id="mobile-select-options" class="mobile-subscription-options"></div>
   </dialog>
 
   <dialog id="task-queue-dialog" aria-labelledby="task-queue-title">

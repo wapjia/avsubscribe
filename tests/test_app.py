@@ -88,6 +88,11 @@ class ReleaseLogicTests(unittest.TestCase):
         video.write_bytes(b"video")
         poster = video_dir / "IPX-123-poster.jpg"
         poster.write_bytes(b"poster")
+        cover = video_dir / "fansrt.jpg"
+        screenshot = video_dir / "screenshot-1.jpg"
+        jpeg = b"\xff\xd8\xff" + b"artwork-data" + b"\xff\xd9"
+        cover.write_bytes(jpeg)
+        screenshot.write_bytes(jpeg)
         mtime_ns = video.stat().st_mtime_ns
         with closing(app.connect_video_database()) as connection, connection:
             connection.execute(
@@ -101,8 +106,13 @@ class ReleaseLogicTests(unittest.TestCase):
             )
             connection.execute(
                 """INSERT INTO local_video_covers(directory, code, source_id, source_url, filename, dmm_code, poster_filename)
-                   VALUES (?, 'IPX-123', '', '', '', 'dmm123', ?)""",
-                (str(video_dir), poster.name),
+                   VALUES (?, 'IPX-123', '', '', ?, 'dmm123', ?)""",
+                (str(video_dir), cover.name, poster.name),
+            )
+            connection.execute(
+                """INSERT INTO local_video_screenshots(directory, code, position, source_url, filename)
+                   VALUES (?, 'IPX-123', 1, '', ?)""",
+                (str(video_dir), screenshot.name),
             )
             connection.execute(
                 """INSERT INTO dmm_screenshot_catalog(dmm_code, urls_json, checked_at, title, title_zh)
@@ -117,6 +127,14 @@ class ReleaseLogicTests(unittest.TestCase):
         self.assertEqual(result[0]["title"], "Translated title")
         self.assertEqual(result[0]["video_path"], str(video))
         self.assertIn("/poster-image?v=", result[0]["poster_image"])
+        self.assertIn("/cover-image?v=", result[0]["cover_image"])
+        self.assertIn("/screenshots/1?v=", result[0]["screenshot_thumbnail"])
+        for key in ("poster_image", "cover_image", "screenshot_thumbnail"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(result[0][key]).query)
+            self.assertEqual(query["file"], [str(video)])
+        self.assertIsNone(app.get_local_cover_image("sub-1", "IPX-123", poster=True, video_path=str(video)))
+        self.assertEqual(app.get_local_cover_image("sub-1", "IPX-123", video_path=str(video)), ("image/jpeg", jpeg))
+        self.assertEqual(app.get_local_screenshot_image("sub-1", "IPX-123", 1, video_path=str(video)), ("image/jpeg", jpeg))
 
     def test_es_module_assets_are_served_with_javascript_mime_types(self):
         self.assertEqual(app.WEB_MEDIA_TYPES[".js"], "application/javascript; charset=utf-8")
@@ -1161,7 +1179,15 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
 
     def test_configured_mteam_request_interval_controls_cross_process_spacing(self):
         app.save_settings({"mteam_request_interval_seconds": 12})
-        with patch.object(app.time, "time", side_effect=[200.0, 200.0, 200.2, 201.0]), patch.object(app.time, "sleep") as sleep:
+        write_json, filesystem_sleep = app.write_json, app.time.sleep
+
+        def write_request_state(path, value):
+            # Windows may briefly lock the state file during an atomic replacement.
+            with patch.object(app.time, "sleep", filesystem_sleep):
+                write_json(path, value)
+
+        with patch.object(app.time, "time", side_effect=[200.0, 200.0, 200.2, 201.0]), \
+             patch.object(app.time, "sleep") as sleep, patch.object(app, "write_json", side_effect=write_request_state):
             app.wait_for_mteam_request()
             app.wait_for_mteam_request()
         sleep.assert_called_once()
@@ -1203,6 +1229,111 @@ class SettingsAndSubscriptionTests(unittest.TestCase):
         status = app.get_status()
         self.assertFalse(status["auto_scan"])
         self.assertEqual(status["next_scan_at"], 0)
+
+    def test_fixed_schedule_settings_preserve_legacy_interval_and_validate_payload(self):
+        app.write_json(app.SETTINGS_FILE, {"auto_scan": False, "poll_interval_minutes": 35})
+        self.assertEqual(app.public_settings()["scan_schedule"], "interval")
+        self.assertEqual(app.public_settings()["scan_time"], "03:00")
+        self.assertEqual(app.public_settings()["scan_weekday"], 0)
+        self.assertFalse(app.public_settings()["auto_scan"])
+        clock = app.datetime.datetime(2026, 12, 14, 9).timestamp()
+        with patch.object(app.time, "time", return_value=clock):
+            app.save_settings({"auto_scan": True, "scan_schedule": "weekly", "scan_time": "09:30", "scan_weekday": 3})
+        saved = app.save_settings({"debug_mode": True})
+        self.assertEqual((saved["scan_schedule"], saved["scan_time"], saved["scan_weekday"]), ("weekly", "09:30", 3))
+        self.assertEqual(app.get_settings()["fixed_schedule_since"], clock)
+        self.assertEqual(app.save_settings({"scan_schedule": "interval"})["poll_interval_minutes"], 35)
+        for invalid in ({"scan_schedule": []}, {"scan_time": "9:30"}, {"scan_time": "24:00"},
+                        {"scan_weekday": -1}, {"scan_weekday": 7}, {"scan_weekday": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(app.AppError):
+                app.save_settings(invalid)
+
+    def test_next_fixed_scan_uses_nas_wall_time_across_midnight_and_week(self):
+        for mode, hour, expected, label in (
+            ("daily", "00:10", app.datetime.datetime(2026, 12, 21, 0, 10), "12/21 00:10"),
+            ("weekly", "21:30", app.datetime.datetime(2026, 12, 21, 21, 30), "12/21 21:30"),
+        ):
+            with self.subTest(mode=mode):
+                app.write_json(app.SETTINGS_FILE, {"scan_schedule": mode, "scan_time": hour, "scan_weekday": 0})
+                now = app.datetime.datetime(2026, 12, 20, 23, 59).timestamp()
+                with patch.object(app.time, "time", return_value=now):
+                    status = app.get_status()
+                self.assertEqual(status["next_scan_at"], expected.timestamp())
+                self.assertEqual(status["next_scan_local"], label)
+                self.assertFalse(status["fixed_scan_pending"])
+
+    def test_fixed_schedule_ignores_offline_slots_and_changes_start_at_next_slot(self):
+        day = app.datetime.datetime(2026, 12, 14, 3).timestamp()
+        app.write_json(app.SETTINGS_FILE, {"scan_schedule": "daily"})
+        app.write_json(app.SCHEDULE_FILE, {"scheduler_started_at": day + 60})
+        with patch.object(app.time, "time", return_value=day + 120):
+            self.assertEqual(app.claim_fixed_scan(app.get_settings()), "")
+            self.assertEqual(app.get_status()["next_scan_local"], "12/15 03:00")
+        app.write_json(app.SCHEDULE_FILE, {"scheduler_started_at": day - 60})
+        with patch.object(app.time, "time", return_value=day + 120):
+            self.assertTrue(app.get_status()["fixed_scan_pending"])
+            app.save_settings({"auto_scan": False})
+            self.assertEqual(app.get_status()["next_scan_at"], 0)
+            app.save_settings({"auto_scan": True})
+            self.assertEqual(app.claim_fixed_scan(app.get_settings()), "")
+            self.assertEqual(app.get_status()["next_scan_local"], "12/15 03:00")
+
+    def test_scheduler_waits_for_repairs_and_manual_queue_then_runs_one_fixed_round(self):
+        before_due = app.datetime.datetime(2026, 12, 14, 2, 59).timestamp()
+        latest_due = app.datetime.datetime(2026, 12, 16, 3).timestamp()
+        clock = before_due
+        calls = []
+        iterations = 0
+        app.write_json(app.SETTINGS_FILE, {"scan_schedule": "daily"})
+        app.save_scan_requests([{"action": "repair_data", "job_id": "repair"}, {"trigger": "manual"}])
+
+        def repair(_request):
+            nonlocal clock
+            calls.append("repair")
+            clock = latest_due + 60
+
+        def sleep(_seconds):
+            nonlocal iterations
+            iterations += 1
+            if iterations == 5:
+                app._stop()
+
+        with patch.object(app, "STOP_SCHEDULER", False), patch.object(app.signal, "signal"), \
+             patch.object(app, "recover_data_repairs"), patch.object(app, "run_due_cover_index_cleanup"), \
+             patch.object(app, "backfill_library_nfo_batch"), \
+             patch.object(app, "run_data_repair_request", side_effect=repair), \
+             patch.object(app, "run_poll", side_effect=lambda trigger, *_: calls.append(trigger)), \
+             patch.object(app.time, "time", side_effect=lambda: clock), patch.object(app.time, "sleep", side_effect=sleep):
+            app.scheduler_loop()
+        self.assertEqual(calls, ["repair", "manual", "scheduled_daily"])
+        self.assertEqual(app.read_json(app.SCHEDULE_FILE, {})["last_fixed_slot_at"], latest_due)
+
+    def test_fixed_round_resumes_cooldown_and_stop_consumes_the_slot(self):
+        due = app.datetime.datetime(2026, 12, 14, 3).timestamp()
+        app.write_json(app.SETTINGS_FILE, {"scan_schedule": "weekly"})
+        app.write_json(app.SCHEDULE_FILE, {"last_run_at": "", "scheduler_started_at": due - 60})
+
+        def stop_during_retry(_deadline):
+            status = app.read_json(app.STATUS_FILE, {})
+            self.assertEqual(status["state"], "waiting_retry")
+            self.assertEqual(status["trigger"], "scheduled_weekly")
+            raise app.CheckStopped("已停止")
+
+        with patch.object(app.time, "time", return_value=due + 1):
+            trigger = app.claim_fixed_scan(app.get_settings())
+            self.assertEqual(trigger, "scheduled_weekly")
+            app.write_json(app.MTEAM_LIMIT_FILE, {"retry_at": due + 60})
+            with patch.object(app, "wait_for_check_deadline", side_effect=app.MTeamRequestInterrupted("后台停止")):
+                interrupted = app.run_poll(trigger)
+            self.assertEqual(interrupted["state"], "waiting_retry")
+            checkpoint = app.read_json(app.STATUS_FILE, {})
+            with patch.object(app, "wait_for_check_deadline", side_effect=stop_during_retry):
+                stopped = app.run_poll("scheduled", resume=checkpoint)
+            self.assertEqual(stopped["state"], "stopped")
+            self.assertEqual(stopped["run_id"], interrupted["run_id"])
+            self.assertEqual(app.claim_fixed_scan(app.get_settings()), "")
+        self.assertEqual(app.read_json(app.SCHEDULE_FILE, {})["last_fixed_slot_at"], due)
+        self.assertTrue(any("每周定点检查" in entry["message"] for entry in app.get_logs()))
 
     def test_active_check_can_be_stopped_and_stop_request_is_scoped_to_run(self):
         app.write_json(app.STATUS_FILE, {"state": "running", "run_id": "active-run", "results": []})

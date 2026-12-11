@@ -52,6 +52,7 @@ let libraryRequest = null;
 let libraryCursor = null;
 let libraryPrefetchAnchor = null;
 let libraryPrefetchScheduled = false;
+let libraryScrollBeforeFullscreen = 0;
 const libraryCodes = new Set();
 let actresses = [];
 let actressGroups = [];
@@ -1625,7 +1626,6 @@ function renderPage() {
   $("#subscription-view").hidden = !subscriptionPage;
   $("#local-videos-view").hidden = !libraryPage;
   $("#dashboard-recent").hidden = !all;
-  $("#dashboard-activity").hidden = !all;
   $("#mobile-subscription-bar").hidden = !showLogs;
   $("#log-section").hidden = !showLogs;
   $("#clear-logs").hidden = !showLogs || (subscriptionPage && !subscriptions.some((item) => item.id === selectedSubscriptionId));
@@ -1747,7 +1747,7 @@ async function openVideoNfo(subscriptionId, code, file) {
   }
 }
 
-function galleryThumbnail(item, subscriptionId, { library = false } = {}) {
+function galleryThumbnail(item, subscriptionId, { library = false, recentCard = null } = {}) {
   const poster = item.poster_image ? appUrl(item.poster_image) : "";
   const localCover = item.cover_image ? appUrl(item.cover_image) : "";
   const remoteCover = sortCoverFiles(item.files || []).find((file) => /^https?:\/\//i.test(file.cover_url || ""))?.cover_url || "";
@@ -1759,10 +1759,18 @@ function galleryThumbnail(item, subscriptionId, { library = false } = {}) {
   const thumbnails = [...new Set([smallImage, poster, ...covers, preview].filter(Boolean))];
   const failed = new Set();
   let displayed = "";
-  const thumbnail = document.createElement("button");
-  thumbnail.type = "button";
-  thumbnail.className = "cover-thumbnail";
-  thumbnail.setAttribute("aria-label", `查看 ${item.code} 封面和截图`);
+  const thumbnail = document.createElement(recentCard ? "span" : "button");
+  if (recentCard) {
+    thumbnail.className = "recent-video-poster";
+    const fallback = document.createElement("span");
+    fallback.className = "recent-video-poster-fallback";
+    fallback.textContent = item.code || "影片";
+    thumbnail.append(fallback);
+  } else {
+    thumbnail.type = "button";
+    thumbnail.className = "cover-thumbnail";
+    thumbnail.setAttribute("aria-label", `查看 ${item.code} 封面和截图`);
+  }
   const image = document.createElement("img");
   image.alt = "";
   image.loading = "lazy";
@@ -1771,17 +1779,18 @@ function galleryThumbnail(item, subscriptionId, { library = false } = {}) {
   const isCoverFallback = () => Boolean(displayed && covers.includes(originalFor(displayed)));
   function showNextThumbnail() {
     displayed = thumbnails.shift() || "";
-    thumbnail.classList.remove("is-landscape-cover");
+    thumbnail.classList.remove("is-landscape-cover", "has-image");
     thumbnail.classList.toggle("is-poster", Boolean(displayed && originalFor(displayed) === poster) || isCoverFallback());
     if (displayed) {
       image.src = displayed;
       thumbnail.append(image);
     } else {
       image.remove();
-      thumbnail.classList.add("cover-thumbnail-unavailable");
+      if (!recentCard) thumbnail.classList.add("cover-thumbnail-unavailable");
     }
   }
   image.addEventListener("load", () => {
+    thumbnail.classList.add("has-image");
     thumbnail.classList.toggle("is-landscape-cover", isCoverFallback() && image.naturalWidth > image.naturalHeight);
   });
   image.addEventListener("error", () => {
@@ -1789,19 +1798,21 @@ function galleryThumbnail(item, subscriptionId, { library = false } = {}) {
     showNextThumbnail();
   });
   showNextThumbnail();
-  if (!library) {
+  if (!library && !recentCard) {
     thumbnail.addEventListener("mouseenter", () => {
       showCoverHoverPreview(thumbnail, [displayed, ...covers, poster].filter((url) => url && !failed.has(url)));
     });
     thumbnail.addEventListener("mouseleave", hideCoverHoverPreview);
   }
-  thumbnail.addEventListener("click", () => {
+  (recentCard || thumbnail).addEventListener("click", () => {
     hideCoverHoverPreview();
     const coverUrl = (displayed && !failed.has(displayed))
       ? originalFor(displayed)
       : [...covers, poster].find((url) => url && !failed.has(url)) || "";
-    const pathKey = !coverUrl ? "" : coverUrl === localCover ? "cover_path" : coverUrl === poster ? "poster_path" : "";
-    openCoverViewer(item.code, coverUrl, subscriptionId, pathKey, item.video_path || item.files?.[0]?.path || "", { scoped: library });
+    const viewerUrl = recentCard ? [localCover, poster, preview].find((url) => url && !failed.has(url)) || "" : coverUrl;
+    const pathKey = !viewerUrl ? "" : viewerUrl === localCover ? "cover_path" : viewerUrl === poster ? "poster_path" : "";
+    openCoverViewer(item.code, viewerUrl, subscriptionId, pathKey, item.video_path || item.files?.[0]?.path || "",
+      { scoped: library || Boolean(recentCard) });
   });
   return thumbnail;
 }
@@ -1840,10 +1851,37 @@ function scheduleLibraryPrefetch() {
     libraryPrefetchScheduled = false;
     if (!libraryVisible || !libraryCursor || libraryRequest || !$("#library-retry").hidden) return;
     // Load page two immediately. Each later request waits until the last page starts entering view.
-    if (!libraryPrefetchAnchor || libraryPrefetchAnchor.getBoundingClientRect().top <= window.innerHeight) {
+    const viewportBottom = $("#local-videos-view").classList.contains("is-fullscreen")
+      ? $("#library-results").getBoundingClientRect().bottom : window.innerHeight;
+    if (!libraryPrefetchAnchor || libraryPrefetchAnchor.getBoundingClientRect().top <= viewportBottom) {
       void loadLibraryPage({ append: true });
     }
   });
+}
+
+function scrollLibraryToTop() {
+  if ($("#local-videos-view").classList.contains("is-fullscreen")) $("#library-results").scrollTop = 0;
+  else window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function setLibraryFullscreen(enabled) {
+  const section = $("#local-videos-view");
+  if (enabled === section.classList.contains("is-fullscreen")) return;
+  if (enabled) libraryScrollBeforeFullscreen = window.scrollY;
+  section.classList.toggle("is-fullscreen", enabled);
+  document.body.classList.toggle("library-fullscreen-open", enabled);
+  $(".sidebar").inert = enabled;
+  const button = $("#library-fullscreen");
+  button.setAttribute("aria-pressed", String(enabled));
+  button.setAttribute("aria-label", enabled ? "退出本地影片全屏" : "全屏查看本地影片");
+  button.title = enabled ? "退出全屏（Esc）" : "全屏查看本地影片";
+  setFullscreenIcon(button, enabled);
+  if (enabled) $("#library-results").scrollTop = 0;
+  else if (libraryVisible) {
+    window.scrollTo({ top: libraryScrollBeforeFullscreen, behavior: "instant" });
+    button.focus({ preventScroll: true });
+  }
+  scheduleLibraryPrefetch();
 }
 
 async function loadLibraryPage({ append = false } = {}) {
@@ -1911,9 +1949,10 @@ function setLibraryVisible(visible) {
   libraryVisible = visible;
   if (visible) {
     renderLibraryControls();
-    window.scrollTo({ top: 0, behavior: "instant" });
+    scrollLibraryToTop();
     void loadLibraryPage();
   } else {
+    setLibraryFullscreen(false);
     libraryRequest?.abort();
     libraryRequest = null;
     for (const id of ["#library-filter-dialog", "#library-sort-dialog"]) {
@@ -2178,6 +2217,12 @@ function setExistingVideoViewMode(mode) {
   renderExistingVideos({ preserveScroll: true });
 }
 
+function setFullscreenIcon(button, enabled) {
+  button.querySelector("path").setAttribute("d", enabled
+    ? "m8 8-5-5m0 5V3h5m8 5 5-5m0 5V3h-5M8 16l-5 5m0-5v5h5m8-5 5 5m0-5v5h-5"
+    : "M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3");
+}
+
 function setExistingFullscreen(enabled) {
   const section = $("#subscription-view .existing-section");
   const button = $("#existing-fullscreen");
@@ -2186,9 +2231,7 @@ function setExistingFullscreen(enabled) {
   button.setAttribute("aria-pressed", String(enabled));
   button.setAttribute("aria-label", enabled ? "退出本地影片全屏" : "全屏查看本地影片");
   button.title = enabled ? "退出全屏（Esc）" : "全屏查看本地影片";
-  button.innerHTML = enabled
-    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m8 8-5-5m0 5V3h5m8 5 5-5m0 5V3h-5M8 16l-5 5m0-5v5h5m8-5 5 5m0-5v5h-5"/></svg>'
-    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>';
+  setFullscreenIcon(button, enabled);
   if (enabled) $("#existing-keyword").focus({ preventScroll: true });
   scheduleLogViewportFill();
 }
@@ -2707,22 +2750,11 @@ function formatDownloadSpeed(bytesPerSecond) {
 }
 
 function renderActivity() {
+  $("#dashboard-activity").hidden = activeView !== "all" || activity.length === 0;
   const body = $("#activity-body");
   body.replaceChildren();
-  const visibleActivity = activity;
-  $("#activity-count").textContent = `${visibleActivity.length} 项`;
-  if (!visibleActivity.length) {
-    const row = document.createElement("tr");
-    row.className = "activity-empty-row";
-    const cell = document.createElement("td");
-    cell.colSpan = 6;
-    cell.className = "empty";
-    cell.textContent = "暂无下载任务";
-    row.append(cell);
-    body.append(row);
-    return;
-  }
-  for (const item of visibleActivity) {
+  $("#activity-count").textContent = `${activity.length} 项`;
+  for (const item of activity) {
     const row = document.createElement("tr");
     row.className = "activity-row";
     const values = [item.subscription, item.code, item.title];
@@ -2789,7 +2821,11 @@ function renderStatus(status) {
   } else if (running || repair) {
     nextScan.textContent = "";
   } else if (!status.auto_scan) {
-    nextScan.textContent = "定时检查未启用";
+    nextScan.textContent = "自动检查未启用";
+  } else if (status.fixed_scan_pending) {
+    nextScan.textContent = "定点检查待执行";
+  } else if (status.next_scan_local) {
+    nextScan.textContent = `下次检查 ${status.next_scan_local}`;
   } else if (Number(status.next_scan_at) > 0) {
     const date = new Date(Number(status.next_scan_at) * 1000);
     nextScan.textContent = Number.isNaN(date.getTime()) ? "" : `下次检查 ${date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}`;
@@ -2862,7 +2898,8 @@ function taskQueueRow(task, sortable = false) {
   const details = document.createElement("div");
   details.className = "task-queue-details";
   const heading = document.createElement("strong");
-  const scope = task.type === "check" ? (task.trigger === "scheduled" ? "定时检查" : task.scope === "all" ? "全局检查" : "订阅检查")
+  const scheduledLabel = { scheduled: "定时检查", scheduled_daily: "每天定点检查", scheduled_weekly: "每周定点检查" }[task.trigger];
+  const scope = task.type === "check" ? (scheduledLabel || (task.scope === "all" ? "全局检查" : "订阅检查"))
     : task.scope === "file" ? "单文件修复" : "整订阅修复";
   const title = [scope, task.performer, task.scope === "file" ? task.code : ""].filter(Boolean).join(" · ");
   const icon = document.createElement("span");
@@ -3190,6 +3227,18 @@ async function refreshDownloadActivity() {
   }
 }
 
+function formatRecentDownloadTime(timestamp, now) {
+  const minutes = Math.floor(Math.max(0, now - timestamp) / 60_000);
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes}分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}天前`;
+  if (days < 365) return `${Math.floor(days / 30)}个月前`;
+  return `${Math.floor(days / 365)}年前`;
+}
+
 function renderRecentVideos() {
   const container = $("#recent-videos");
   const count = $("#recent-count");
@@ -3203,45 +3252,33 @@ function renderRecentVideos() {
     container.append(empty);
     return;
   }
+  const now = Date.now();
   for (const item of recentVideos) {
     const card = document.createElement("button");
     card.className = "recent-video-card";
     card.type = "button";
     card.title = [item.code, item.title, item.subscription].filter(Boolean).join(" · ");
-    card.addEventListener("click", () => {
-      const cover = item.cover_image || item.poster_image || "";
-      openCoverViewer(
-        item.code,
-        cover ? appUrl(cover) : "",
-        item.subscription_id,
-        item.cover_image ? "cover_path" : item.poster_image?.includes("/poster-image") ? "poster_path" : "",
-        item.video_path || "",
-      );
-    });
-
-    const poster = document.createElement("span");
-    poster.className = "recent-video-poster";
-    const fallback = document.createElement("span");
-    fallback.className = "recent-video-poster-fallback";
-    fallback.textContent = item.code || "影片";
-    poster.append(fallback);
-    if (item.poster_image) {
-      const image = document.createElement("img");
-      image.src = appUrl(item.poster_image);
-      image.alt = "";
-      image.loading = "lazy";
-      image.decoding = "async";
-      image.addEventListener("load", () => poster.classList.add("has-image"), { once: true });
-      poster.append(image);
-    }
+    const poster = galleryThumbnail(item, item.subscription_id, { recentCard: card });
     const details = document.createElement("span");
     details.className = "recent-video-details";
+    const meta = document.createElement("span");
+    meta.className = "recent-video-meta";
     const code = document.createElement("strong");
     code.textContent = item.code || "未知番号";
+    meta.append(code);
+    const timestamp = Number(item.mtime_ns) / 1_000_000;
+    const date = new Date(timestamp);
+    if (timestamp > 0 && Number.isFinite(date.getTime())) {
+      const time = document.createElement("time");
+      time.dateTime = date.toISOString();
+      time.textContent = formatRecentDownloadTime(timestamp, now);
+      time.title = date.toLocaleString("zh-CN", { hour12: false });
+      meta.append(time);
+    }
     const title = document.createElement("span");
     title.className = "recent-video-title";
     title.textContent = item.title || item.subscription || "";
-    details.append(code, title);
+    details.append(meta, title);
     card.append(poster, details);
     container.append(card);
   }
@@ -3497,6 +3534,26 @@ function renderPosterWatermarkPreview() {
   }
 }
 
+function updateScanScheduleFields() {
+  const mode = $("#scan-schedule").value;
+  $("#scan-schedule-fields").hidden = !$("#auto-scan").checked;
+  $("#scan-interval-field").hidden = mode !== "interval";
+  $("#scan-weekday-field").hidden = mode !== "weekly";
+  $("#scan-time-field").hidden = mode === "interval";
+}
+
+function renderScanSchedule(settings) {
+  const [hour, minute] = (settings.scan_time || "03:00").split(":");
+  $("#auto-scan").checked = settings.auto_scan;
+  $("#scan-schedule").value = settings.scan_schedule || "interval";
+  $("#poll-interval").value = settings.poll_interval_minutes;
+  $("#scan-hour").value = hour;
+  $("#scan-minute").value = minute;
+  $("#scan-weekday").value = String(settings.scan_weekday ?? 0);
+  updateScanScheduleFields();
+  syncMobileSelects($("#settings-view"));
+}
+
 async function loadSettings() {
   const settings = await api("/api/settings");
   const client = settings.downloader;
@@ -3524,12 +3581,11 @@ async function loadSettings() {
   $("#log-retention-days").value = settings.log_retention_days || 15;
   renderPathMappings();
   $("#downloader-state").textContent = client.url ? "已配置" : "未配置";
-  $("#auto-scan").checked = settings.auto_scan;
+  renderScanSchedule(settings);
   $("#freeleech-only").checked = Boolean(settings.freeleech_only);
   $("#block-vr-videos").checked = Boolean(settings.block_vr_videos);
   uncensoredKeywords = Array.isArray(settings.uncensored_keywords) ? [...settings.uncensored_keywords] : ["LTX"];
   renderUncensoredKeywordTags();
-  $("#poll-interval").value = settings.poll_interval_minutes;
   $("#mteam-request-interval").value = settings.mteam_request_interval_seconds;
   if (!activeView) openWorkspaceView(startupViews[startupPage]);
   else renderPage();
@@ -3594,6 +3650,8 @@ function renderPathMappings() {
 }
 
 async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) {
+  const autoScan = $("#auto-scan").checked;
+  const scanSchedule = $("#scan-schedule").value;
   const buttons = [$("#save-settings"), $("#save-settings-footer")].filter(Boolean);
   for (const button of buttons) button.disabled = true;
   const pendingUncensoredKeywords = $("#uncensored-keyword").value
@@ -3604,8 +3662,9 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
       username: $("#client-user").value.trim(), password: $("#client-password").value,
       path_mappings: pathMappings
     },
-    poll_interval_minutes: Number($("#poll-interval").value),
-    mteam_request_interval_seconds: Number($("#mteam-request-interval").value), auto_scan: $("#auto-scan").checked,
+    auto_scan: autoScan,
+    scan_schedule: scanSchedule,
+    mteam_request_interval_seconds: Number($("#mteam-request-interval").value),
     freeleech_only: $("#freeleech-only").checked,
     block_vr_videos: $("#block-vr-videos").checked,
     uncensored_keywords: [...uncensoredKeywords, ...pendingUncensoredKeywords],
@@ -3625,6 +3684,9 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     startup_page: $("#startup-page").value,
     clear_mteam_token: clearToken
   };
+  if (autoScan && scanSchedule === "interval") payload.poll_interval_minutes = Number($("#poll-interval").value);
+  if (autoScan && scanSchedule !== "interval") payload.scan_time = `${$("#scan-hour").value}:${$("#scan-minute").value}`;
+  if (autoScan && scanSchedule === "weekly") payload.scan_weekday = Number($("#scan-weekday").value);
   if ($("#mteam-token").value) payload.mteam_token = $("#mteam-token").value;
   if ($("#azure-key").value) payload.azure_key = $("#azure-key").value;
   try {
@@ -3654,8 +3716,10 @@ async function saveSettings({ clearToken = false, clearAzureKey = false } = {}) 
     renderAzureSettings(settings);
     $("#debug-mode").checked = Boolean(settings.debug_mode);
     $("#mteam-request-interval").value = settings.mteam_request_interval_seconds;
+    renderScanSchedule(settings);
     renderPathMappings();
     renderPage();
+    void refresh();
     toast(clearToken ? "令牌已清除" : clearAzureKey ? "Azure 密钥已清除" : "设置已保存");
   } catch (error) { toast(error.message, true); }
   finally { for (const button of buttons) button.disabled = false; }
@@ -3764,6 +3828,7 @@ for (const kind of ["filter", "sort"]) {
   const form = $(`#library-${kind}-form`);
   $(`#library-${kind}`).addEventListener("click", () => {
     for (const field of form.elements) if (field.name) field.value = libraryQuery[field.name];
+    syncMobileSelects(form);
     modal.showModal();
   });
   modal.querySelector(".library-dialog-close").addEventListener("click", () => modal.close());
@@ -3777,11 +3842,15 @@ for (const kind of ["filter", "sort"]) {
     if (changes.every(([key, value]) => libraryQuery[key] === value)) return;
     Object.assign(libraryQuery, Object.fromEntries(changes));
     renderLibraryControls();
-    window.scrollTo({ top: 0, behavior: "instant" });
+    scrollLibraryToTop();
     void loadLibraryPage();
   });
 }
 $("#library-retry").addEventListener("click", () => void loadLibraryPage({ append: Boolean(libraryCursor) }));
+$("#library-fullscreen").addEventListener("click", () => {
+  setLibraryFullscreen(!$("#local-videos-view").classList.contains("is-fullscreen"));
+});
+$("#library-results").addEventListener("scroll", scheduleLibraryPrefetch, { passive: true });
 window.addEventListener("scroll", scheduleLibraryPrefetch, { passive: true });
 window.addEventListener("resize", scheduleLibraryPrefetch);
 $("#add-actress").addEventListener("click", (event) => {
@@ -3920,6 +3989,118 @@ $("#log-category-filter").addEventListener("change", () => {
   scheduleLogsFilterReload();
   $("#log-list").scrollTop = 0;
 });
+
+const mobileSelectDialog = $("#mobile-select-dialog");
+const mobileSelectOptions = $("#mobile-select-options");
+const mobileSelectTriggers = new Map();
+let openMobileSelect = null;
+
+function mobileSelectLabel(select) {
+  return select.getAttribute("aria-label") || select.labels[0]?.textContent.trim() || "选择选项";
+}
+
+function syncMobileSelects(root) {
+  for (const select of root.querySelectorAll("select")) mobileSelectTriggers.get(select)?.();
+}
+
+function renderMobileSelectOptions(select) {
+  const hadFocus = mobileSelectOptions.contains(document.activeElement);
+  const options = [...select.options].map((option) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.disabled = option.disabled;
+    button.className = "mobile-subscription-option";
+    button.classList.toggle("selected", option.selected);
+    button.setAttribute("aria-pressed", String(option.selected));
+    const name = document.createElement("span");
+    name.className = "mobile-subscription-option-name";
+    name.textContent = option.textContent;
+    const mark = document.createElement("span");
+    mark.className = "mobile-subscription-option-mark";
+    mark.textContent = "✓";
+    mark.setAttribute("aria-hidden", "true");
+    button.append(name, mark);
+    button.addEventListener("click", () => {
+      if (!option.selected) {
+        select.selectedIndex = option.index;
+        select.dispatchEvent(new Event("input", { bubbles: true }));
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      mobileSelectDialog.close();
+    });
+    return button;
+  });
+  mobileSelectOptions.replaceChildren(...options);
+  if (hadFocus) (mobileSelectOptions.querySelector(".selected:not(:disabled)") || mobileSelectOptions.querySelector("button:not(:disabled)"))?.focus();
+}
+
+const mobileSelectObserver = new MutationObserver((changes) => {
+  const selects = new Set(changes.map(({ target }) => target.closest("select")).filter(Boolean));
+  for (const select of selects) {
+    mobileSelectTriggers.get(select)?.();
+    if (openMobileSelect?.select === select && mobileSelectDialog.open) renderMobileSelectOptions(select);
+  }
+});
+
+for (const select of document.querySelectorAll("select")) {
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "mobile-subscription-picker mobile-select-trigger";
+  trigger.dataset.select = select.id;
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.setAttribute("aria-controls", mobileSelectDialog.id);
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.innerHTML = '<span></span><span class="mobile-picker-chevron" aria-hidden="true"></span>';
+  const sync = () => {
+    const label = select.selectedOptions[0]?.textContent || "请选择";
+    trigger.firstElementChild.textContent = label;
+    trigger.setAttribute("aria-label", `${mobileSelectLabel(select)}：${label}`);
+    trigger.disabled = select.disabled || !select.options.length;
+  };
+  const open = () => {
+    if (mobileSelectDialog.open || trigger.disabled) return;
+    openMobileSelect = { select, trigger };
+    $("#mobile-select-title").textContent = mobileSelectLabel(select);
+    renderMobileSelectOptions(select);
+    mobileSelectDialog.showModal();
+    trigger.setAttribute("aria-expanded", "true");
+    mobileSelectOptions.querySelector(".selected:not(:disabled)")?.focus();
+  };
+  trigger.addEventListener("click", open);
+  for (const label of select.labels) {
+    label.addEventListener("click", (event) => {
+      if (!mobileLayout.matches) return;
+      event.preventDefault();
+      trigger.focus();
+      open();
+    });
+  }
+  select.addEventListener("change", sync);
+  select.addEventListener("invalid", (event) => {
+    if (!mobileLayout.matches) return;
+    event.preventDefault();
+    trigger.focus();
+    toast(select.validationMessage, true);
+  });
+  select.classList.add("mobile-select-source");
+  mobileSelectObserver.observe(select, { childList: true, subtree: true, attributes: true });
+  mobileSelectTriggers.set(select, sync);
+  select.after(trigger);
+  sync();
+}
+document.addEventListener("reset", (event) => requestAnimationFrame(() => syncMobileSelects(event.target)));
+$("#mobile-select-close").addEventListener("click", () => mobileSelectDialog.close());
+mobileSelectDialog.addEventListener("click", (event) => {
+  if (event.target === mobileSelectDialog) mobileSelectDialog.close();
+});
+mobileSelectDialog.addEventListener("close", () => {
+  openMobileSelect?.trigger.setAttribute("aria-expanded", "false");
+  openMobileSelect = null;
+});
+mobileLayout.addEventListener("change", () => {
+  if (!mobileLayout.matches && mobileSelectDialog.open) mobileSelectDialog.close();
+});
+
 function setLogFullscreen(enabled) {
   const section = $("#log-section");
   const button = $("#log-fullscreen");
@@ -3938,6 +4119,8 @@ $("#log-fullscreen").addEventListener("click", () => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     hideCoverHoverPreview();
+    if (mobileSelectDialog.open) return;
+    if (!document.querySelector("dialog[open]")) setLibraryFullscreen(false);
     if ($("#subscription-view .existing-section").classList.contains("is-fullscreen")) setExistingFullscreen(false);
     if ($("#log-section").classList.contains("is-fullscreen")) setLogFullscreen(false);
   }
@@ -3958,6 +4141,15 @@ $("#open-task-queue").addEventListener("click", () => {
 taskQueueDialog.addEventListener("close", () => finishTaskQueueDrag(null, false));
 $("#save-settings").addEventListener("click", () => saveSettings());
 $("#save-settings-footer").addEventListener("click", () => saveSettings());
+$("#auto-scan").addEventListener("change", updateScanScheduleFields);
+$("#scan-schedule").addEventListener("change", updateScanScheduleFields);
+for (const [selector, count] of [["#scan-hour", 24], ["#scan-minute", 60]]) {
+  const options = Array.from({ length: count }, (_, index) => {
+    const value = String(index).padStart(2, "0");
+    return new Option(value, value);
+  });
+  $(selector).replaceChildren(...options);
+}
 $("#poster-watermark-controls").addEventListener("change", renderPosterWatermarkPreview);
 $("#poster-watermark-controls").addEventListener("input", renderPosterWatermarkPreview);
 $("#poster-preview-examples").addEventListener("change", renderPosterWatermarkPreview);
